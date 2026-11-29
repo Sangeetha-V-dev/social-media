@@ -1,5 +1,10 @@
 import { defineConfig, devices } from "@playwright/test";
 
+import { getLocalSupabaseEnv } from "./tests/helpers/local-supabase-env.mjs";
+
+// End-to-end tests always run against the local Supabase stack, never a hosted project.
+const localEnv = process.env.PLAYWRIGHT_BASE_URL ? {} : getLocalSupabaseEnv();
+
 const port = Number(process.env.PORT ?? 3000);
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://localhost:${port}`;
 
@@ -23,6 +28,7 @@ export default defineConfig({
     : {
         command: "npm run build && npm run start",
         url: baseURL,
+        env: localEnv,
         reuseExistingServer: !process.env.CI,
         timeout: 300_000,
       },

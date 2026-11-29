@@ -12,6 +12,8 @@
     "port": 54321,
     // Schemas to expose in your API. Tables, views and stored procedures in this schema will get API
     // endpoints. `public` and `graphql_public` schemas are included by default.
+    // SocialFlow: never add `private` here. It holds helper functions, worker functions and
+    // server-only tables that must not be reachable through the Data API.
     "schemas": ["public", "graphql_public"],
     // Extra schemas to add to the search_path of every request.
     "extra_search_path": ["public", "extensions"],
@@ -133,7 +135,10 @@
   "storage": {
     "enabled": true,
     // The maximum file size allowed (e.g. "5MB", "500KB").
-    "file_size_limit": "50MiB",
+    // SocialFlow: raised from 50MiB so the `media` bucket's own limit (500 MB, set in the
+    // media migration together with the allowed MIME types) is the effective one locally.
+    // The buckets (`media` private, `avatars` public) are created by that migration, not here.
+    "file_size_limit": "500MiB",
 
     // Uncomment to configure local storage buckets
     // "buckets": {
@@ -186,11 +191,13 @@
     "enabled": true,
     // The base URL of your website. Used as an allow-list for redirects and for constructing URLs used
     // in emails.
-    "site_url": "http://127.0.0.1:3000",
+    // SocialFlow: the email templates build their links from this value
+    // ({{ .SiteURL }}/auth/confirm?token_hash=...).
+    "site_url": "http://localhost:3000",
     // The public URL that Auth serves on. Defaults to the API external URL with `/auth/v1` appended.
     // "external_url": "",
     // A list of *exact* URLs that auth providers are permitted to redirect to post authentication.
-    "additional_redirect_urls": ["https://127.0.0.1:3000"],
+    "additional_redirect_urls": ["http://localhost:3000/**", "http://127.0.0.1:3000/**"],
     // How long tokens are valid for, in seconds. Defaults to 3600 (1 hour), maximum 604,800 (1 week).
     "jwt_expiry": 3600,
     // JWT issuer URL. If not set, defaults to auth.external_url.
@@ -258,7 +265,9 @@
       // addresses. If disabled, only the new email is required to confirm.
       "double_confirm_changes": true,
       // If enabled, users need to confirm their email address before signing in.
-      "enable_confirmations": false,
+      // SocialFlow: on. Sign-up answers "check your email" and create_workspace() needs a
+      // verified email. Local mail is caught by Mailpit (http://127.0.0.1:54324).
+      "enable_confirmations": true,
       // If enabled, users will need to reauthenticate or have logged in recently to change their password.
       "secure_password_change": false,
       // If enabled, users will need to provide their current password to change their password, unless
@@ -282,13 +291,22 @@
       //   "sender_name": "Admin"
       // },
 
-      // Uncomment to customize email template
-      // "template": {
-      //   "invite": {
-      //     "subject": "You have been invited",
-      //     "content_path": "./supabase/templates/invite.html"
-      //   }
-      // },
+      // SocialFlow: links use the token-hash format handled by app/auth/confirm/route.ts:
+      // {{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=...&next=...
+      "template": {
+        "confirmation": {
+          "subject": "Confirm your email for SocialFlow AI",
+          "content_path": "./supabase/templates/confirmation.html"
+        },
+        "recovery": {
+          "subject": "Reset your SocialFlow AI password",
+          "content_path": "./supabase/templates/recovery.html"
+        },
+        "invite": {
+          "subject": "You have been invited to SocialFlow AI",
+          "content_path": "./supabase/templates/invite.html"
+        }
+      },
 
       // Uncomment to customize notification email template
       // "notification": {
