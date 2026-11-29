@@ -56,6 +56,7 @@ const TEXT_PAIRS: Array<[fg: string, bg: string]> = [
   ["text-subtle", "surface-2"],
   ["primary-fg", "primary"],
   ["primary-fg", "primary-hover"],
+  ["primary-fg", "danger"], // danger button label
   ["primary", "bg"],
   ["primary", "surface"],
   ["primary", "primary-soft"],

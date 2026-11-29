@@ -14,7 +14,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: ["./tests/helpers/vitest-setup.ts"],
-    include: ["{app,components,config,features,hooks,lib}/**/*.test.{ts,tsx}"],
+    include: ["{app,components,config,features,hooks,lib}/**/*.test.{ts,tsx}", "instrumentation.test.ts"],
     exclude: ["node_modules", ".next", "tests/e2e/**", "tests/integration/**"],
     restoreMocks: true,
   },

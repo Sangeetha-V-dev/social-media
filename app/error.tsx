@@ -1,0 +1,31 @@
+"use client";
+
+export default function RootError({
+  error,
+  reset,
+}: {
+  error: Error & { digest?: string };
+  reset: () => void;
+}) {
+  return (
+    <main id="main-content" className="flex flex-1 items-center justify-center px-4 py-24">
+      <div role="alert" className="max-w-sm text-center">
+        <h1 className="text-2xl font-semibold tracking-tight">Something went wrong</h1>
+        <p className="mt-2 text-sm text-muted">
+          The page could not be shown. Try again, and if it keeps happening, contact support with
+          the reference below.
+        </p>
+        {error.digest ? (
+          <p className="mt-3 font-mono text-xs text-muted">Reference: {error.digest}</p>
+        ) : null}
+        <button
+          type="button"
+          onClick={reset}
+          className="mt-6 inline-flex h-9 cursor-pointer items-center rounded-control bg-primary px-3 text-sm font-medium text-primary-fg hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          Try again
+        </button>
+      </div>
+    </main>
+  );
+}
