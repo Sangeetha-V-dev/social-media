@@ -2,7 +2,7 @@
 
 Multi-tenant social media management SaaS: connect accounts, compose, schedule, publish, comments, inbox, AI writing help, automations, analytics, predictions.
 
-The full blueprint is in `docs/`. Start with `docs/PROJECT_CREATION_BLUEPRINT.md`. Before working on an area, read its document:
+The full blueprint is in `docs/`. **This project has no `src/` directory**: the docs were written before that decision, so read every `src/x` path in them as `x` at the repository root. Start with `docs/PROJECT_CREATION_BLUEPRINT.md`. Before working on an area, read its document:
 
 | Working on | Read |
 |---|---|
@@ -40,22 +40,22 @@ npm run check              # lint + typecheck + test + build  (run before every 
 npx supabase start                    # local database, auth, storage, mail (Docker)
 npx supabase migration new <name>     # create a migration
 npm run db:reset                      # apply all migrations + seed locally
-npm run db:types                      # regenerate src/types/database.types.ts
+npm run db:types                      # regenerate types/database.types.ts
 ```
 
 ## Folder rules
 
 ```
-src/app/            routing only: thin pages, layouts, loading/error files, Route Handlers
-src/components/     ui/ (primitives)  layout/  forms/  charts/  shared/   — no data fetching
-src/features/<x>/   components/  actions.ts  queries.ts  schemas.ts  types.ts  worker.ts
-src/lib/            supabase/  dal/  social/  ai/  prediction/  security/  notifications/  audit/  utils/
-src/config/         env.ts (Zod-validated), site.ts, platforms.ts, limits.ts
-src/types/          database.types.ts (generated — never edit by hand)
+app/            routing only: thin pages, layouts, loading/error files, Route Handlers
+components/     ui/ (primitives)  layout/  forms/  charts/  shared/   — no data fetching
+features/<x>/   components/  actions.ts  queries.ts  schemas.ts  types.ts  worker.ts
+lib/            supabase/  dal/  social/  ai/  prediction/  security/  notifications/  audit/  utils/
+config/         env.ts (Zod-validated), site.ts, platforms.ts, limits.ts
+types/          database.types.ts (generated — never edit by hand)
 supabase/           migrations/  tests/  seed.sql  config.toml
 ```
 
-- Workspace pages live under `src/app/(app)/w/[workspaceSlug]/`.
+- Workspace pages live under `app/(app)/w/[workspaceSlug]/`.
 - UI mutations are **Server Actions** in `features/*/actions.ts`. Reads are **Server Components** calling `features/*/queries.ts`.
 - **Route Handlers** exist only for third-party callers: `/auth/*`, `/api/social/*/callback`, `/api/webhooks/*`, `/api/cron/*`, `/api/exports/*`.
 - `features/A` imports another feature only through its `queries.ts`, `types.ts` or `components/`.
@@ -75,11 +75,11 @@ supabase/           migrations/  tests/  seed.sql  config.toml
 - Server Actions return `ActionResult<T>` (`{ ok: true, data }` or `{ ok: false, error }`). Do not throw for expected problems.
 - `cookies()`, `headers()`, `params`, `searchParams` are async: always `await`.
 - Server-only modules start with `import 'server-only'`.
-- Read environment variables only through `src/config/env.ts`.
+- Read environment variables only through `config/env.ts`.
 
 ## Next.js rules
 
-- The request interceptor is `src/proxy.ts` (Next.js 16). There is no `middleware.ts`.
+- The request interceptor is `proxy.ts` (Next.js 16). There is no `middleware.ts`.
 - `proxy.ts` only refreshes the session and does an optimistic redirect. It is not a security boundary. Layouts are not a security boundary either.
 - Default to Server Components. Add `'use client'` only to interactive leaves.
 - Cache Components is on. **Never put `'use cache'` on workspace data.** Wrap runtime data in `<Suspense>` with a skeleton.
@@ -88,7 +88,7 @@ supabase/           migrations/  tests/  seed.sql  config.toml
 
 ## Tailwind CSS rules
 
-- Tailwind v4 utilities only. Tokens are in `src/app/globals.css` under `@theme`. There is no `tailwind.config.*`.
+- Tailwind v4 utilities only. Tokens are in `app/globals.css` under `@theme`. There is no `tailwind.config.*`.
 - Use semantic tokens (`bg-surface`, `text-muted`, `border-border`, `bg-primary`). No raw hex values and no raw palette classes in components.
 - Always give borders a colour (`border border-border`); the v4 default is `currentColor`.
 - Use v4 names: `shadow-xs`, `rounded-xs`, `outline-hidden`, `ring-3`, `bg-black/50`.
