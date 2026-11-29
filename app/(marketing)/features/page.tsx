@@ -17,8 +17,16 @@ export default function FeaturesPage() {
         ))}
       </ul>
 
-      <h2 className="mt-16 text-lg font-semibold">Platform support</h2>
-      <div className="mt-4 overflow-x-auto rounded-card border border-border bg-surface">
+      <h2 id="platform-support-heading" className="mt-16 text-lg font-semibold">
+        Platform support
+      </h2>
+      {/* Scrolls sideways on narrow screens, so it must be reachable by keyboard. */}
+      <div
+        role="region"
+        aria-labelledby="platform-support-heading"
+        tabIndex={0}
+        className="mt-4 overflow-x-auto rounded-card border border-border bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
         <table className="w-full min-w-[40rem] text-left text-sm">
           <thead className="bg-surface-2 text-xs text-muted">
             <tr>
