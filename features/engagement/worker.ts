@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import { PLATFORM_IDS, isPlatformId, type PlatformId } from "@/config/platforms";
+import { enqueueAutomationEvent } from "@/lib/automations/events";
 import type { CronJobContext, CronJobStats } from "@/lib/cron/run-job";
 import { logger } from "@/lib/logger";
 import { toSocialApiError } from "@/lib/social/errors";
@@ -55,6 +56,12 @@ export type EngagementDeps = {
   accountIds?: readonly string[];
   /** The run stops taking new work after this long. */
   timeBudgetMs?: number;
+  /**
+   * Runs after the sync: labels the sentiment of new comments. Injected by the cron route
+   * (a feature does not import another feature's worker); the counters it returns are added
+   * to the job's stats. A failure is logged and never fails the sync.
+   */
+  runSentiment?: (budget: { remainingMs: number }) => Promise<CronJobStats>;
 };
 
 // ---------------------------------------------------------------------------
@@ -229,6 +236,29 @@ type AccountRow = {
   external_account_id: string;
 };
 
+/**
+ * Tells the automation queue about a newly stored comment or message.
+ * Only a contact's inbound item can start a workflow: our own replies, platform
+ * echoes and automation sends are marked "own" and are ignored there (loop protection).
+ * enqueueAutomationEvent never throws.
+ */
+async function emitEngagementEvent(
+  type: "comment_received" | "message_received",
+  account: IngestAccount,
+  entityId: string,
+  occurredAt: Date,
+  fromContact: boolean,
+): Promise<void> {
+  await enqueueAutomationEvent({
+    type,
+    workspaceId: account.workspaceId,
+    socialAccountId: account.id,
+    entityId,
+    occurredAt,
+    origin: fromContact ? "contact" : "own",
+  });
+}
+
 function toIngestAccount(row: AccountRow, platform: PlatformId): IngestAccount {
   return { id: row.id, workspaceId: row.workspace_id, platform, externalAccountId: row.external_account_id };
 }
@@ -247,6 +277,15 @@ async function applyEvent(
     if (event.comment) {
       const result = await ingestComment(db, account, event.comment);
       inserted = result.inserted ? 1 : 0;
+      if (result.inserted) {
+        await emitEngagementEvent(
+          "comment_received",
+          account,
+          result.id,
+          event.comment.platformCreatedAt,
+          !event.comment.isOwn,
+        );
+      }
     }
     if (event.action === "hidden" || event.action === "unhidden") {
       await setCommentHiddenFlag(db, account, event.externalCommentId, event.action === "hidden");
@@ -260,6 +299,16 @@ async function applyEvent(
       participantExternalId: event.participantExternalId,
     });
     const result = await ingestMessage(db, account, conversation.id, event.message);
+    if (result.inserted) {
+      const fromContact = event.action !== "echo" && event.message.direction === "inbound";
+      await emitEngagementEvent(
+        "message_received",
+        account,
+        result.id,
+        event.message.platformCreatedAt,
+        fromContact,
+      );
+    }
     return { comments: 0, messages: result.inserted ? 1 : 0 };
   }
 
@@ -505,7 +554,16 @@ async function syncComments(
       const items: NormalisedComment[] = [...result.items].sort(byTime);
       for (const comment of items) {
         const outcome = await ingestComment(admin, account, comment, { trustHidden: true });
-        if (outcome.inserted) inserted += 1;
+        if (outcome.inserted) {
+          inserted += 1;
+          await emitEngagementEvent(
+            "comment_received",
+            account,
+            outcome.id,
+            comment.platformCreatedAt,
+            !comment.isOwn,
+          );
+        }
       }
       cursor = result.nextCursor;
       if (cursor === null || outOfTime()) break;
@@ -551,7 +609,16 @@ async function syncMessages(
     const messages: NormalisedMessage[] = [...conversation.messages].sort(byTime);
     for (const message of messages) {
       const outcome = await ingestMessage(admin, account, stored.id, message);
-      if (outcome.inserted) inserted += 1;
+      if (outcome.inserted) {
+        inserted += 1;
+        await emitEngagementEvent(
+          "message_received",
+          account,
+          outcome.id,
+          message.platformCreatedAt,
+          message.direction === "inbound",
+        );
+      }
     }
   }
   return inserted;
@@ -592,8 +659,27 @@ async function syncAccount(
  * others. Every poll, failed or not, sets `engagement_sync_attempted_at`; only a successful
  * one sets `engagement_synced_at` and `social_accounts.last_synced_at`.
  * Idempotent: overlapping runs write the same rows once.
+ *
+ * 3. Last, when `deps.runSentiment` is given: sentiment labels for comments that have none.
  */
 export async function runSyncEngagement(ctx: CronJobContext, deps: EngagementDeps = {}): Promise<CronJobStats> {
+  const stats = await syncEngagement(ctx, deps);
+  if (!deps.runSentiment) return stats;
+
+  const budget = deps.timeBudgetMs ?? SYNC_ENGAGEMENT.timeBudgetMs;
+  try {
+    const sentiment = await deps.runSentiment({ remainingMs: Math.max(0, budget - ctx.elapsedMs()) });
+    return { ...stats, ...sentiment };
+  } catch (error) {
+    logger.error("engagement.sync.sentiment_failed", {
+      runId: ctx.runId,
+      reason: error instanceof Error ? error.name : "unknown",
+    });
+    return stats;
+  }
+}
+
+async function syncEngagement(ctx: CronJobContext, deps: EngagementDeps): Promise<CronJobStats> {
   const admin = deps.admin ?? createAdminClient();
   const now = deps.now?.() ?? new Date();
   const budget = deps.timeBudgetMs ?? SYNC_ENGAGEMENT.timeBudgetMs;

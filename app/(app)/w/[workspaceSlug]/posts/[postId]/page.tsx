@@ -9,8 +9,11 @@ import { PostActions } from "@/features/posts/components/post-actions";
 import { PostDetail } from "@/features/posts/components/post-detail";
 import { getPostPermissions } from "@/features/posts/permissions";
 import { getPost } from "@/features/posts/queries";
+import { AttemptHistory } from "@/features/scheduler/components/attempt-history";
+import { PostsLiveRefresh } from "@/features/scheduler/components/posts-live-refresh";
+import { listPublishingAttempts } from "@/features/scheduler/queries";
 import { routes } from "@/lib/constants/routes";
-import { mustSubmitForApproval } from "@/lib/dal/permissions";
+import { can, mustSubmitForApproval } from "@/lib/dal/permissions";
 import { requireWorkspacePermission } from "@/lib/dal/workspace";
 import { cn } from "@/lib/utils/cn";
 import { uuidSchema } from "@/lib/validations/common";
@@ -27,6 +30,7 @@ export default async function PostPage({ params }: PageProps<"/w/[workspaceSlug]
   // Null for a post of another workspace too: the answer is the same on purpose.
   const post = await getPost(workspaceSlug, id.data);
   if (!post) notFound();
+  const publishing = await listPublishingAttempts(workspaceSlug, post.id);
 
   const workspaceRoutes = routes.workspace(ctx.workspace.slug);
   const permissions = getPostPermissions(ctx.role, { status: post.status, isOwn: post.isOwn });
@@ -56,6 +60,15 @@ export default async function PostPage({ params }: PageProps<"/w/[workspaceSlug]
       />
 
       <PostDetail post={post} timezone={ctx.workspace.timezone} />
+
+      <AttemptHistory
+        workspaceSlug={ctx.workspace.slug}
+        timezone={ctx.workspace.timezone}
+        variants={publishing}
+        canPublish={can(ctx.role, "posts.publish")}
+      />
+      {/* Live status: the page re-reads its data when this post or one of its targets changes. */}
+      <PostsLiveRefresh workspaceId={ctx.workspace.id} postId={post.id} />
     </div>
   );
 }

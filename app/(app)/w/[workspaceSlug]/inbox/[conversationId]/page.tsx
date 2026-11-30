@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 
+import { AiReplySuggestion } from "@/features/ai-replies/components/ai-reply-suggestion";
+import { getReplyAiStatus, getSuggestionFor } from "@/features/ai-replies/queries";
 import { EngagementLive } from "@/features/engagement/components/engagement-live";
 import { getEngagementPermissions, listAssignees } from "@/features/engagement/queries";
 import { MarkConversationRead } from "@/features/inbox/components/conversation-controls";
@@ -23,12 +25,15 @@ export default async function ConversationPage({
   const conversation = await getConversation(workspace.slug, conversationId);
   if (!conversation) notFound();
 
-  const [list, permissions, assignees] = await Promise.all([
+  const [list, permissions, assignees, ai] = await Promise.all([
     // The list pane shows the conversations that share this one's status.
     listConversations(workspace.slug, { status: conversation.status }),
     getEngagementPermissions(workspace.slug),
     listAssignees(workspace.slug),
+    // Null for a role that may not use AI: the reply box then has no "Suggest reply".
+    getReplyAiStatus(workspace.slug),
   ]);
+  const waiting = ai ? await getSuggestionFor(workspace.slug, { type: "conversation", id: conversation.id }) : null;
   const workspaceRoutes = routes.workspace(workspace.slug);
   const now = new Date();
   const backHref = workspaceRoutes.inbox({ status: conversation.status === "open" ? undefined : conversation.status });
@@ -62,6 +67,18 @@ export default async function ConversationPage({
           permissions={permissions}
           backHref={backHref}
           now={now.toISOString()}
+          aiSuggestionSlot={
+            ai ? (
+              <AiReplySuggestion
+                key={conversation.id}
+                workspaceSlug={workspace.slug}
+                ai={ai}
+                // The reply permission and the approval permission belong to the same roles.
+                canApprove={permissions.canReply}
+                initial={waiting}
+              />
+            ) : undefined
+          }
         />
         <ContactPanel
           workspaceSlug={workspace.slug}

@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
 
 import { PageHeader } from "@/components/shared/page-header";
+import { ComposerAssistantSlot } from "@/features/ai-studio/components/composer-assistant-slot";
 import { PostComposer } from "@/features/posts/components/composer";
 import { getPost, listComposerTargets } from "@/features/posts/queries";
+import { ScheduleControls } from "@/features/scheduler/components/schedule-controls";
 import { can, mustSubmitForApproval } from "@/lib/dal/permissions";
 import { requireWorkspacePermission } from "@/lib/dal/workspace";
 import { uuidSchema } from "@/lib/validations/common";
@@ -51,6 +53,10 @@ export default async function CreatePage({ params, searchParams }: PageProps<"/w
         canApprove={can(ctx.role, "posts.approve")}
         canSchedule={can(ctx.role, "posts.schedule")}
         showSubmit={mustSubmitForApproval(ctx.role) || ctx.workspace.approvalRequired}
+        assistantSlot={<ComposerAssistantSlot workspaceSlug={ctx.workspace.slug} />}
+        schedulingSlot={
+          <ScheduleControls timeZone={ctx.workspace.timezone} approvalRequired={ctx.workspace.approvalRequired} />
+        }
       />
     </div>
   );

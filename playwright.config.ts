@@ -7,7 +7,8 @@ import { getMockPlatformEnv } from "./tests/helpers/mock-platform/env.mjs";
 // platform server — never a hosted project or a real social platform.
 const localEnv = process.env.PLAYWRIGHT_BASE_URL
   ? {}
-  : { ...getLocalSupabaseEnv(), ...getMockPlatformEnv() };
+  : // AI_PROVIDER=fake selects the deterministic, clearly labelled test provider: no real AI calls.
+    { ...getLocalSupabaseEnv(), ...getMockPlatformEnv(), AI_PROVIDER: "fake" };
 
 const port = Number(process.env.PORT ?? 3000);
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://localhost:${port}`;

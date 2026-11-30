@@ -48,6 +48,7 @@ import {
 import { POST_LIMITS } from "../schemas";
 import type { PostDto, PostStatus, PostValidationDto, PublishTargetDto } from "../types";
 import { AccountSelector } from "./account-selector";
+import { ComposerAssistantContext, type ComposerAssistantValue } from "./composer-assistant-context";
 import { ComposerMediaList } from "./composer-media";
 import { ComposerSchedulingContext, type ComposerSchedulingValue } from "./composer-scheduling-context";
 import { PlatformOptionsForm } from "./platform-options-form";
@@ -83,6 +84,12 @@ export type PostComposerProps = {
    * "Publish now" of the scheduler phase are mounted here; this component builds neither.
    */
   schedulingSlot?: ReactNode;
+  /**
+   * ASSISTANT SLOT. Rendered below the text tabs inside `ComposerAssistantContext` (see
+   * `useComposerAssistant`): the panel reads the text of the open tab and may insert into or
+   * replace it. The AI assistant of the AI studio phase is mounted here.
+   */
+  assistantSlot?: ReactNode;
 };
 
 type SaveState = "idle" | "saving" | "saved" | "error";
@@ -136,6 +143,7 @@ export function PostComposer({
   canSchedule,
   showSubmit,
   schedulingSlot,
+  assistantSlot,
 }: PostComposerProps) {
   const router = useRouter();
   const toast = useToast();
@@ -347,6 +355,23 @@ export function PostComposer({
     },
   };
 
+  // The tab that is open: the shared text, or the version of one selected account.
+  const activeTarget = selectedTargets.find((target) => target.accountId === state.activeTab) ?? null;
+  const setActiveText = (value: string) => {
+    const text = value.slice(0, POST_LIMITS.maxContentLength);
+    if (activeTarget) dispatch({ type: "set_variant_content", accountId: activeTarget.accountId, value: text });
+    else dispatch({ type: "set_content", value: text });
+  };
+  const activeText = activeTarget ? effectiveContent(state, activeTarget.accountId) : state.content;
+  const assistant: ComposerAssistantValue = {
+    workspaceSlug,
+    platform: activeTarget?.platform ?? null,
+    label: activeTarget ? platformName(activeTarget.platform) : "Shared text",
+    text: activeText,
+    insertText: (text) => setActiveText(activeText.trim().length > 0 ? `${activeText.trimEnd()}\n\n${text}` : text),
+    replaceText: setActiveText,
+  };
+
   const issuesByAccount = new Map(validation?.variants.map((variant) => [variant.accountId, variant.issues]) ?? []);
   const altTextPlatforms = [
     ...new Set(selectedTargets.filter((target) => target.supportsAltText).map((target) => platformName(target.platform))),
@@ -488,6 +513,16 @@ export function PostComposer({
               );
             })}
           </Tabs>
+
+          {/* Assistant slot: the AI assistant of the AI studio phase mounts here. */}
+          {assistantSlot ? (
+            <ComposerAssistantContext value={assistant}>
+              {/* Hidden while the slot renders nothing (for example a role without the feature). */}
+              <div data-slot="composer-assistant" className="empty:hidden">
+                {assistantSlot}
+              </div>
+            </ComposerAssistantContext>
+          ) : null}
 
           <Field label="Link" hint="Optional. Attached as a link where the platform has link posts.">
             <Input

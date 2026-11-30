@@ -6,6 +6,9 @@ import { Suspense } from "react";
 import { PageHeader } from "@/components/shared/page-header";
 import { buttonVariants } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
+import { AiReplySuggestion } from "@/features/ai-replies/components/ai-reply-suggestion";
+import { ApprovalQueue } from "@/features/ai-replies/components/approval-queue";
+import { getReplyAiStatus, getSuggestionFor, listPendingSuggestions } from "@/features/ai-replies/queries";
 import { CommentFiltersBar } from "@/features/comments/components/comment-filters";
 import { CommentList } from "@/features/comments/components/comment-list";
 import { CommentReplyDrawer } from "@/features/comments/components/comment-reply-drawer";
@@ -40,13 +43,16 @@ async function CommentDrawer({
   commentId: string;
   query: CommentSearchParams;
 }) {
-  const [thread, permissions, assignees] = await Promise.all([
+  const [thread, permissions, assignees, ai] = await Promise.all([
     getCommentThread(workspaceSlug, commentId),
     getEngagementPermissions(workspaceSlug),
     listAssignees(workspaceSlug),
+    // Null for a role that may not use AI: the drawer then has no "Suggest reply".
+    getReplyAiStatus(workspaceSlug),
   ]);
   // The comment was deleted, or the link belongs to another workspace: show the list only.
   if (!thread) return null;
+  const waiting = ai ? await getSuggestionFor(workspaceSlug, { type: "comment", id: thread.selectedId }) : null;
 
   return (
     <CommentReplyDrawer
@@ -57,8 +63,25 @@ async function CommentDrawer({
       assignees={assignees}
       closeHref={listHref(workspaceSlug, query, { cursor: query.cursor })}
       now={new Date().toISOString()}
+      aiSuggestionSlot={
+        ai ? (
+          <AiReplySuggestion
+            workspaceSlug={workspaceSlug}
+            ai={ai}
+            // The reply permission and the approval permission belong to the same roles.
+            canApprove={permissions.canReply}
+            initial={waiting}
+          />
+        ) : undefined
+      }
     />
   );
+}
+
+/** AI reply drafts that wait for a reviewer. Rendered for roles that may approve them. */
+async function AiApprovalQueue({ workspaceSlug }: { workspaceSlug: string }) {
+  const [items, ai] = await Promise.all([listPendingSuggestions(workspaceSlug), getReplyAiStatus(workspaceSlug)]);
+  return <ApprovalQueue workspaceSlug={workspaceSlug} items={items} canApprove synthetic={ai?.synthetic ?? false} />;
 }
 
 export default async function CommentsPage({
@@ -92,6 +115,12 @@ export default async function CommentsPage({
         }
         className="pb-0"
       />
+
+      {can(role, "engagement.approve_ai_reply") ? (
+        <Suspense fallback={null}>
+          <AiApprovalQueue workspaceSlug={workspace.slug} />
+        </Suspense>
+      ) : null}
 
       <CommentFiltersBar workspaceSlug={workspace.slug} accounts={accounts} filters={filters} />
 

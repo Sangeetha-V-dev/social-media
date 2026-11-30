@@ -64,8 +64,10 @@ describe("/api/cron/sync-engagement", () => {
 
     expect(mocks.rpc).toHaveBeenCalledWith("start_job_run", expect.objectContaining({ p_job_name: "sync-engagement" }));
     expect(mocks.runSyncEngagement).toHaveBeenCalledTimes(1);
-    // The job gets the cron context only; test-only dependencies are never passed by the route.
-    expect(mocks.runSyncEngagement.mock.calls[0]).toHaveLength(1);
+    // The job gets the cron context and the one production dependency the route
+    // supplies: the sentiment batch, which lives in another feature.
+    expect(mocks.runSyncEngagement.mock.calls[0]).toHaveLength(2);
+    expect(mocks.runSyncEngagement.mock.calls[0]?.[1]).toEqual({ runSentiment: expect.any(Function) });
     expect(mocks.runSyncEngagement.mock.calls[0]?.[0]).toMatchObject({
       runId: expect.any(String),
       elapsedMs: expect.any(Function),
