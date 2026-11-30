@@ -118,7 +118,7 @@ export async function listInstagramAccounts(tokens: TokenSet): Promise<Connectab
       path: "/me",
       pathTemplate: "/me",
       accessToken: tokens.accessToken,
-      query: { fields: "user_id,username,name,account_type,profile_picture_url" },
+      query: { fields: "id,user_id,username,name,account_type,profile_picture_url" },
     },
     instagramProfileSchema,
   );

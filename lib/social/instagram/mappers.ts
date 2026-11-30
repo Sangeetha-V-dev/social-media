@@ -49,6 +49,12 @@ export const instagramProfileSchema = wrappedOrFlat(
   z.object({
     /** The Instagram professional account id (equals `entry[].id` in webhooks). `id` is app-scoped. */
     user_id: idText,
+    /**
+     * The app-scoped user id. Stored as `metadata.metaUserId` so a Meta data-deletion request
+     * finds the account whichever of the two ids its `user_id` carries.
+     * UNVERIFIED: the data-deletion page does not say which id an Instagram Login app receives.
+     */
+    id: idText.optional(),
     username: z.string().min(1),
     name: z.string().optional(),
     account_type: z.string().optional(),
@@ -66,7 +72,10 @@ export function mapInstagramProfile(profile: z.output<typeof instagramProfileSch
     username: profile.username,
     avatarUrl: profile.profile_picture_url ?? null,
     profileUrl: `https://www.instagram.com/${profile.username}/`,
-    metadata: { accountType: profile.account_type ?? null },
+    metadata: {
+      accountType: profile.account_type ?? null,
+      ...(profile.id ? { metaUserId: profile.id } : {}),
+    },
     tokens: null,
     unavailableReason: null,
   };

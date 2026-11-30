@@ -104,7 +104,6 @@ export function TopPostsTable({ workspaceSlug, timeZone, top, rangeLabel }: TopP
         {top.unmeasuredCount > 0
           ? ` ${formatNumber(top.unmeasuredCount)} more ${top.unmeasuredCount === 1 ? "post has" : "posts have"} no numbers yet.`
           : ""}
-        {top.truncated ? " Only the newest 100 posts of the range were compared." : ""}
       </p>
     </div>
   );

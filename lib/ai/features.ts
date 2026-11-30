@@ -73,8 +73,8 @@ import {
  *
  * These functions do NOT check the session, permissions, plan credits or rate limits and
  * do not write to the database. The Server Action wrapper does that, in this order:
- * session -> membership -> `requirePermission('ai.use')` -> `checkCredits` -> rate limit ->
- * feature function -> `recordGeneration` -> `consumeCredits`.
+ * session -> membership -> `requirePermission('ai.use')` -> rate limit -> `tryConsumeCredits`
+ * -> feature function -> `recordGeneration` (-> `refundCredits` when the call failed).
  *
  * Every text in a result is untrusted plain text: render it as text, never as HTML.
  * Nothing here publishes, schedules or sends anything.
@@ -103,6 +103,8 @@ export type AIFeatureResult<K extends AIGenerationKind, T> = {
   readonly usage: AIUsage;
   readonly latencyMs: number;
   readonly finishReason: AIFinishReason;
+  /** The provider's request ID of the last call, when it sent one. */
+  readonly requestId: string | null;
   /** True when the first model output was malformed and a repair request fixed it. */
   readonly repaired: boolean;
   /** Items the guardrails removed (too long, HTML, invalid hashtag, ...). */
@@ -177,6 +179,7 @@ async function runFeature<K extends AIGenerationKind, O, T>(
       usage: result.usage,
       latencyMs: result.latencyMs,
       finishReason: result.finishReason,
+      requestId: result.requestId,
       repaired: result.repaired,
       dropped: finalized.dropped,
       limits: plan.limits,

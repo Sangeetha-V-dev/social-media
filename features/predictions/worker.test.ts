@@ -71,6 +71,9 @@ class MemoryStore implements PredictionTrainStore {
   pending: PendingActual[] = [];
   actuals = new Map<string, { actual: Json; evaluatedAt: string }>();
   failFor: string | null = null;
+  /** The next promotion fails as the database function would: nothing changes. */
+  failPromotion = false;
+  promotions: string[] = [];
   private nextId = 1;
 
   async listAccounts({ afterId, limit, accountIds }: Parameters<PredictionTrainStore["listAccounts"]>[0]) {
@@ -119,13 +122,26 @@ class MemoryStore implements PredictionTrainStore {
     return id;
   }
 
-  async setModelStatus(item: TrainAccount, modelId: string, status: "active" | "retired") {
+  async retireModel(item: TrainAccount, modelId: string) {
     const model = this.models.find((row) => row.id === modelId && row.social_account_id === item.id);
     if (!model) throw new Error("model not found");
-    if (status === "active" && this.models.some((row) => row.social_account_id === item.id && row.status === "active")) {
-      throw new Error("unique violation: one active model per account");
+    model.status = "retired";
+  }
+
+  /** As `promote_prediction_model`: both changes or neither. */
+  async promoteModel(item: TrainAccount, modelId: string) {
+    const model = this.models.find((row) => row.id === modelId && row.social_account_id === item.id);
+    if (!model) throw new Error("model not found");
+    if (this.failPromotion) {
+      this.failPromotion = false;
+      throw new Error("database unavailable");
     }
-    model.status = status;
+    if (model.status === "insufficient_data") throw new Error("CONFLICT: model_not_promotable");
+    for (const row of this.models) {
+      if (row.social_account_id === item.id && row.status === "active") row.status = "retired";
+    }
+    model.status = "active";
+    this.promotions.push(modelId);
   }
 
   async refreshInsufficientModel(
@@ -367,6 +383,31 @@ describe("runTrainPredictions: promotion rule", () => {
     await runTrainPredictions(cronCtx(), deps());
 
     expect(store.modelsOf("acc-1").filter((model) => model.status === "active")).toHaveLength(1);
+  });
+
+  it("promotes in one step: the new version is activated by a single store call", async () => {
+    store.seed(account("acc-1"), patterned(150));
+    seedActiveModel("acc-1", evaluationWithRelativeError(patterned(150), 50));
+
+    await runTrainPredictions(cronCtx(), deps());
+
+    const promoted = store.modelsOf("acc-1").find((model) => model.version === 2);
+    expect(store.promotions).toEqual([promoted?.id]);
+  });
+
+  it("keeps the previous model active when the promotion fails, and reports the account as failed", async () => {
+    store.seed(account("acc-1"), patterned(150));
+    seedActiveModel("acc-1", evaluationWithRelativeError(patterned(150), 50));
+    store.failPromotion = true;
+
+    const stats = await runTrainPredictions(cronCtx(), deps());
+
+    expect(stats).toMatchObject({ modelsPromoted: 0, accountsFailed: 1 });
+    // The new version is stored, but the account still answers with the old one.
+    expect(store.modelsOf("acc-1").map((model) => [model.version, model.status])).toEqual([
+      [1, "active"],
+      [2, "retired"],
+    ]);
   });
 
   it("does not store a copy when the posts are the same as last night", async () => {

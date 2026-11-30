@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   revokeAndDeleteCredentials: vi.fn(),
   refreshCredentials: vi.fn(),
   getAdapterContext: vi.fn(),
+  checkFacebookPageToken: vi.fn(),
   subscribeFacebook: vi.fn(),
   unsubscribeFacebook: vi.fn(),
   subscribeInstagram: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock("@/lib/social/oauth/tokens", () => ({
   getAdapterContext: mocks.getAdapterContext,
 }));
 vi.mock("@/lib/social/facebook", () => ({
+  checkFacebookPageToken: mocks.checkFacebookPageToken,
   subscribeFacebookPageWebhooks: mocks.subscribeFacebook,
   unsubscribeFacebookPageWebhooks: mocks.unsubscribeFacebook,
 }));
@@ -39,14 +41,27 @@ vi.mock("@/lib/social/instagram", () => ({ subscribeInstagramWebhooks: mocks.sub
 vi.mock("@/lib/social/capabilities", () => ({ deriveCapabilities: mocks.deriveCapabilities }));
 vi.mock("@/lib/social/registry", () => ({ isPlatformAvailable: () => true }));
 vi.mock("@/lib/social/errors", () => ({
-  toSocialApiError: (error: unknown) => ({ toJSON: () => ({ message: String(error) }) }),
+  toSocialApiError: (error: unknown) => {
+    const source = (error ?? {}) as { category?: string; code?: string };
+    return {
+      category: source.category ?? "unknown",
+      code: source.code ?? null,
+      toJSON: () => ({ message: String(error) }),
+    };
+  },
 }));
 
 import type { RefreshOutcome } from "@/lib/social/oauth/tokens";
 import type { ConnectableAccount, TokenSet } from "@/lib/social/types";
 import type { AdminSupabaseClient } from "@/lib/supabase/admin";
 
-import { deleteMetaUserData, disconnectAccount, runRefreshTokens, saveConnectedAccounts } from "./worker";
+import {
+  deleteMetaUserData,
+  disconnectAccount,
+  runRefreshTokens,
+  saveConnectedAccounts,
+  WEBHOOK_SUBSCRIBE_FAILED_MESSAGE,
+} from "./worker";
 
 // ---------------------------------------------------------------------------
 // A recording stand-in for the admin client: every builder method returns the builder,
@@ -302,6 +317,170 @@ describe("runRefreshTokens", () => {
 });
 
 // ---------------------------------------------------------------------------
+// runRefreshTokens: tokens without an expiry date
+// ---------------------------------------------------------------------------
+
+describe("runRefreshTokens: weekly check of tokens that never expire", () => {
+  const pageCredential = (overrides: Record<string, unknown> = {}) =>
+    credential(0, { access_token_expires_at: null, last_refreshed_at: "2026-10-01T00:00:00.000Z", ...overrides });
+  const pageAccount = (overrides: Record<string, unknown> = {}) =>
+    account({ platform: "facebook", username: null, metadata: { category: "Bakery" }, ...overrides });
+
+  function checkSetup(options: {
+    credential?: Record<string, unknown>;
+    account?: Record<string, unknown>;
+    check?: () => Promise<void>;
+    elapsedMs?: () => number;
+  } = {}) {
+    const admin = fakeAdmin({
+      // First scan (tokens that expire soon): nothing. Second scan: the Page token.
+      social_account_credentials: [{ data: [] }, { data: [pageCredential(options.credential)] }],
+      social_accounts: [{ data: [pageAccount(options.account)] }, {}],
+      workspaces: [{ data: { slug: "acme" } }],
+      workspace_members: [{ data: [{ user_id: USER }, { user_id: "admin-user" }] }],
+    });
+    const checkToken = vi.fn(options.check ?? (async () => undefined));
+    const refresh = vi.fn();
+    const run = () =>
+      runRefreshTokens(
+        { runId: "run-1", elapsedMs: options.elapsedMs ?? (() => 0) },
+        { admin: admin.client, now: () => NOW, refresh, isAvailable: () => true, checkToken },
+      );
+    return { admin, checkToken, refresh, run };
+  }
+
+  it("test-calls an active Page token and records when it was checked", async () => {
+    const { admin, checkToken, refresh, run } = checkSetup();
+    const stats = await run();
+
+    expect(checkToken).toHaveBeenCalledTimes(1);
+    expect(checkToken).toHaveBeenCalledWith({ socialAccountId: ACCOUNT, workspaceId: WORKSPACE, platform: "facebook" });
+    expect(stats).toMatchObject({ tokensChecked: 1, tokensInvalid: 0, tokenChecksInconclusive: 0, needsReauth: 0, notifications: 0 });
+    // Never handed to the refresh path: there is nothing to refresh.
+    expect(refresh).not.toHaveBeenCalled();
+
+    const scan = admin.statements.filter((item) => item.table === "social_account_credentials")[1];
+    expect(has(scan, "is", "access_token_expires_at", null)).toBe(true);
+    const accounts = admin.statements.find((item) => item.table === "social_accounts");
+    expect(has(accounts, "eq", "status", "active")).toBe(true);
+    expect(has(accounts, "in", "platform", ["facebook"])).toBe(true);
+
+    const stamp = admin.find("social_accounts", "update")[0];
+    // The other metadata is kept; the account's status is not touched.
+    expect(stamp?.calls[0]?.args[0]).toEqual({ metadata: { category: "Bakery", tokenCheckedAt: NOW.toISOString() } });
+    expect(has(stamp, "eq", "id", ACCOUNT)).toBe(true);
+    expect(has(stamp, "eq", "workspace_id", WORKSPACE)).toBe(true);
+    expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["it was checked less than a week ago", { account: { metadata: { tokenCheckedAt: new Date(NOW.getTime() - 6 * DAY).toISOString() } } }],
+    ["it was connected less than a week ago", { credential: { last_refreshed_at: new Date(NOW.getTime() - 2 * DAY).toISOString() } }],
+  ])("does not call the platform when %s", async (_label, options) => {
+    const { admin, checkToken, run } = checkSetup(options);
+    const stats = await run();
+    expect(checkToken).not.toHaveBeenCalled();
+    expect(stats).toMatchObject({ tokensChecked: 0 });
+    expect(admin.find("social_accounts", "update")).toHaveLength(0);
+  });
+
+  it("checks again once the last check is a week old", async () => {
+    const { checkToken, run } = checkSetup({
+      account: { metadata: { tokenCheckedAt: new Date(NOW.getTime() - 8 * DAY).toISOString() } },
+    });
+    expect(await run()).toMatchObject({ tokensChecked: 1 });
+    expect(checkToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks the account needs_reauth and notifies exactly like a refused refresh on an auth error", async () => {
+    const { admin, run } = checkSetup({
+      check: async () => {
+        throw Object.assign(new Error("token revoked"), { category: "auth", code: "190" });
+      },
+    });
+    const stats = await run();
+
+    expect(stats).toMatchObject({ tokensChecked: 1, tokensInvalid: 1, needsReauth: 1, notifications: 2 });
+    const update = admin.find("social_accounts", "update")[0];
+    expect(update?.calls[0]?.args[0]).toMatchObject({ status: "needs_reauth", last_error: expect.stringContaining("Reconnect") });
+    expect(update?.calls[0]?.args[0]).not.toHaveProperty("metadata");
+    expect(has(update, "eq", "id", ACCOUNT)).toBe(true);
+    expect(has(update, "eq", "workspace_id", WORKSPACE)).toBe(true);
+
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+    const [recipients, payload] = mocks.notify.mock.calls[0] ?? [];
+    expect(recipients).toEqual([USER, "admin-user"]);
+    expect(payload).toMatchObject({
+      workspaceId: WORKSPACE,
+      type: "account.needs_reauth",
+      severity: "error",
+      title: "Facebook Fake Bakery needs to be reconnected",
+      entityType: "social_account",
+      entityId: ACCOUNT,
+      actionUrl: "/w/acme/accounts",
+      dedupeKey: `account.needs_reauth:${ACCOUNT}:2026-10-01T00:00:00.000Z`,
+      email: true,
+    });
+    expect(mocks.logActivity).toHaveBeenCalledWith(
+      { workspaceId: WORKSPACE, actorId: null, actorType: "system" },
+      "social_account.needs_reauth",
+      { type: "social_account", id: ACCOUNT },
+      { platform: "facebook", reason: "190" },
+    );
+  });
+
+  it.each(["network", "rate_limit", "platform", "unknown"])("changes nothing on a %s error", async (category) => {
+    const { admin, run } = checkSetup({
+      check: async () => {
+        throw Object.assign(new Error("no answer"), { category });
+      },
+    });
+    const stats = await run();
+
+    expect(stats).toMatchObject({ tokensChecked: 1, tokensInvalid: 0, tokenChecksInconclusive: 1, needsReauth: 0 });
+    // Not stamped either: the check is simply tried again on a later run.
+    expect(admin.find("social_accounts", "update")).toHaveLength(0);
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it("ignores an account row whose workspace differs from its credentials", async () => {
+    const { checkToken, run } = checkSetup({ account: { workspace_id: "another-workspace" } });
+    expect(await run()).toMatchObject({ tokensChecked: 0 });
+    expect(checkToken).not.toHaveBeenCalled();
+  });
+
+  it("skips a platform that has no token check", async () => {
+    const { checkToken, run } = checkSetup({ account: { platform: "telegram" } });
+    expect(await run()).toMatchObject({ tokensChecked: 0 });
+    expect(checkToken).not.toHaveBeenCalled();
+  });
+
+  it("stays inside the time budget", async () => {
+    const { checkToken, run } = checkSetup({ elapsedMs: () => 10 * 60 * 1000 });
+    const stats = await run();
+    expect(stats).toMatchObject({ tokensChecked: 0, stoppedEarly: true });
+    expect(checkToken).not.toHaveBeenCalled();
+  });
+
+  it("uses the platform's own check with the account's stored credentials by default", async () => {
+    const context = { socialAccountId: ACCOUNT, platform: "facebook" };
+    mocks.getAdapterContext.mockResolvedValue(context);
+    const admin = fakeAdmin({
+      social_account_credentials: [{ data: [] }, { data: [pageCredential()] }],
+      social_accounts: [{ data: [pageAccount()] }, {}],
+    });
+    const stats = await runRefreshTokens(
+      { runId: "run-1", elapsedMs: () => 0 },
+      { admin: admin.client, now: () => NOW, isAvailable: () => true },
+    );
+    expect(mocks.getAdapterContext).toHaveBeenCalledWith({ socialAccountId: ACCOUNT, workspaceId: WORKSPACE }, expect.anything());
+    expect(mocks.checkFacebookPageToken).toHaveBeenCalledWith(context);
+    expect(stats).toMatchObject({ tokensChecked: 1, tokensInvalid: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // saveConnectedAccounts
 // ---------------------------------------------------------------------------
 
@@ -421,7 +600,66 @@ describe("saveConnectedAccounts", () => {
       { admin: admin.client },
     );
     expect(result.saved).toHaveLength(1);
+    expect(result.failed).toBe(0);
     expect(mocks.logger.warn).toHaveBeenCalledWith("accounts.webhook_subscribe_failed", expect.anything());
+    // The accounts page shows the note; the account itself stays active.
+    const note = admin.find("social_accounts", "update")[0];
+    expect(note?.calls[0]?.args[0]).toEqual({
+      last_error: WEBHOOK_SUBSCRIBE_FAILED_MESSAGE,
+      metadata: { category: "Test", webhookSubscription: "failed" },
+    });
+    expect(note?.calls[0]?.args[0]).not.toHaveProperty("status");
+    expect(has(note, "eq", "id", ACCOUNT)).toBe(true);
+    expect(has(note, "eq", "workspace_id", WORKSPACE)).toBe(true);
+    expect(mocks.logActivity.mock.calls[0]?.[1]).toBe("social_account.connected");
+  });
+
+  it("writes no note when the subscription works", async () => {
+    const admin = fakeAdmin({ social_accounts: [{ data: null }, { data: { id: ACCOUNT, display_name: "Page" } }] });
+    await saveConnectedAccounts({ ...input, loginTokens: tokenSet("login"), accounts: [page("1001")] }, { admin: admin.client });
+    expect(mocks.subscribeFacebook).toHaveBeenCalledTimes(1);
+    expect(admin.find("social_accounts", "update")).toHaveLength(0);
+  });
+
+  it("subscribes again when an account is reconnected, with the new credentials", async () => {
+    const fresh = tokenSet("fresh");
+    const admin = fakeAdmin({ social_accounts: [{ data: { id: ACCOUNT, display_name: "Page" } }, {}] });
+    await saveConnectedAccounts(
+      { ...input, loginTokens: tokenSet("login"), accounts: [page("1001", { tokens: fresh })] },
+      { admin: admin.client },
+    );
+    expect(mocks.subscribeFacebook).toHaveBeenCalledWith(
+      expect.objectContaining({ socialAccountId: ACCOUNT, workspaceId: WORKSPACE, accessToken: fresh.accessToken }),
+    );
+  });
+
+  it("uses the Instagram helper for an Instagram account and none for a platform without one", async () => {
+    const instagram = fakeAdmin({ social_accounts: [{ data: null }, { data: { id: ACCOUNT, display_name: "IG" } }] });
+    await saveConnectedAccounts(
+      { ...input, platform: "instagram", loginTokens: tokenSet("login"), accounts: [page("1784", { accountType: "business" })] },
+      { admin: instagram.client },
+    );
+    expect(mocks.subscribeInstagram).toHaveBeenCalledWith(expect.objectContaining({ platform: "instagram", externalAccountId: "1784" }));
+    expect(mocks.subscribeFacebook).not.toHaveBeenCalled();
+
+    vi.clearAllMocks();
+    mocks.deriveCapabilities.mockReturnValue(CAPABILITIES);
+    const youtube = fakeAdmin({ social_accounts: [{ data: null }, { data: { id: ACCOUNT, display_name: "YT" } }] });
+    const result = await saveConnectedAccounts(
+      { ...input, platform: "youtube", loginTokens: tokenSet("login"), accounts: [page("UC1", { accountType: "channel" })] },
+      { admin: youtube.client },
+    );
+    expect(result.saved).toHaveLength(1);
+    expect(mocks.subscribeFacebook).not.toHaveBeenCalled();
+    expect(mocks.subscribeInstagram).not.toHaveBeenCalled();
+    expect(youtube.find("social_accounts", "update")).toHaveLength(0);
+  });
+
+  it("does not subscribe when the granted scopes do not allow webhooks", async () => {
+    mocks.deriveCapabilities.mockReturnValue({ ...CAPABILITIES, webhooks: false });
+    const admin = fakeAdmin({ social_accounts: [{ data: null }, { data: { id: ACCOUNT, display_name: "Page" } }] });
+    await saveConnectedAccounts({ ...input, loginTokens: tokenSet("login"), accounts: [page("1001")] }, { admin: admin.client });
+    expect(mocks.subscribeFacebook).not.toHaveBeenCalled();
   });
 });
 
@@ -489,7 +727,7 @@ describe("deleteMetaUserData", () => {
 
     const result = await deleteMetaUserData({ userId: "17840000000000001", confirmationCode: "abc123" }, { admin: admin.client });
 
-    expect(result).toEqual({ accounts: 2 });
+    expect(result).toEqual({ accounts: 2, deletedRows: 0 });
     const lookup = admin.statements[0];
     expect(has(lookup, "in", "platform", ["facebook", "instagram"])).toBe(true);
     expect(has(lookup, "eq", "external_account_id", "17840000000000001")).toBe(true);
@@ -506,10 +744,76 @@ describe("deleteMetaUserData", () => {
     );
   });
 
+  it("finds Facebook Pages by the login id recorded when they were connected", async () => {
+    const admin = fakeAdmin({
+      social_accounts: [{ data: [] }, { data: [{ id: ACCOUNT, workspace_id: WORKSPACE, platform: "facebook" }] }, {}],
+      scheduled_posts: [{ data: [] }],
+    });
+    const result = await deleteMetaUserData({ userId: "5000000000000001", confirmationCode: "abc123" }, { admin: admin.client });
+
+    expect(result.accounts).toBe(1);
+    const byLogin = admin.statements[1];
+    expect(has(byLogin, "in", "platform", ["facebook", "instagram"])).toBe(true);
+    expect(has(byLogin, "filter", "metadata->>metaUserId", "eq", "5000000000000001")).toBe(true);
+    expect(mocks.deleteCredentials).toHaveBeenCalledWith({ socialAccountId: ACCOUNT, workspaceId: WORKSPACE }, expect.anything());
+  });
+
+  it("deletes the comments, conversations, analytics and webhook payloads fetched for each account, in its own workspace", async () => {
+    const rows = [
+      { id: ACCOUNT, workspace_id: WORKSPACE, platform: "facebook" },
+      { id: "other-account", workspace_id: "other-workspace", platform: "instagram" },
+    ];
+    const counted = (count: number) => [{ count } as unknown as Result];
+    const admin = fakeAdmin({
+      social_accounts: [{ data: rows }, { data: [] }, {}],
+      comments: counted(7),
+      conversations: counted(2),
+      analytics_snapshots: counted(30),
+      webhook_events: counted(1),
+      scheduled_posts: [{ data: [] }],
+    });
+
+    const result = await deleteMetaUserData({ userId: "1", confirmationCode: "c" }, { admin: admin.client });
+
+    expect(result).toEqual({ accounts: 2, deletedRows: 80 });
+    for (const table of ["comments", "conversations", "analytics_snapshots", "webhook_events"]) {
+      const deletes = admin.find(table, "delete");
+      expect(deletes).toHaveLength(2);
+      expect(has(deletes[0], "eq", "workspace_id", WORKSPACE)).toBe(true);
+      expect(has(deletes[0], "eq", "social_account_id", ACCOUNT)).toBe(true);
+      // The second account is deleted with its own workspace id, taken from its own row.
+      expect(has(deletes[1], "eq", "workspace_id", "other-workspace")).toBe(true);
+      expect(has(deletes[1], "eq", "social_account_id", "other-account")).toBe(true);
+    }
+    // Messages go with their conversation (foreign key cascade): no statement of their own.
+    expect(admin.statements.some((item) => item.table === "messages")).toBe(false);
+    // The account row itself stays, disconnected.
+    expect(admin.find("social_accounts", "delete")).toHaveLength(0);
+    expect(admin.find("social_accounts", "update")[0]?.calls[0]?.args[0]).toMatchObject({ status: "disconnected" });
+  });
+
+  it("gives no confirmation when fetched data cannot be deleted, and keeps the credentials for a retry", async () => {
+    const admin = fakeAdmin({
+      social_accounts: [{ data: [{ id: ACCOUNT, workspace_id: WORKSPACE, platform: "facebook" }] }, { data: [] }],
+      conversations: [{ error: { code: "23503" } }],
+    });
+    await expect(deleteMetaUserData({ userId: "1", confirmationCode: "c" }, { admin: admin.client })).rejects.toThrow(/conversations/);
+    expect(mocks.deleteCredentials).not.toHaveBeenCalled();
+    expect(admin.find("social_accounts", "update")).toHaveLength(0);
+    expect(mocks.logger.error).toHaveBeenCalledWith(
+      "accounts.data_deletion_failed",
+      expect.objectContaining({ table: "conversations", code: "23503" }),
+    );
+  });
+
   it("does nothing, successfully, when no account matches", async () => {
     const admin = fakeAdmin({ social_accounts: [{ data: [] }] });
-    expect(await deleteMetaUserData({ userId: "1", confirmationCode: "c" }, { admin: admin.client })).toEqual({ accounts: 0 });
+    expect(await deleteMetaUserData({ userId: "1", confirmationCode: "c" }, { admin: admin.client })).toEqual({
+      accounts: 0,
+      deletedRows: 0,
+    });
     expect(mocks.deleteCredentials).not.toHaveBeenCalled();
+    expect(admin.find("comments", "delete")).toHaveLength(0);
   });
 
   it("throws when the accounts cannot be read, so no confirmation is given", async () => {

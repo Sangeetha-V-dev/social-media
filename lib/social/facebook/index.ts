@@ -37,6 +37,7 @@ export const facebookAdapter: SocialAdapter = {
   parseWebhook: parseFacebookWebhook,
 };
 
+export { checkFacebookPageToken } from "./oauth";
 export { facebookOptionsSchema } from "./publish";
 export {
   subscribeFacebookPageWebhooks,

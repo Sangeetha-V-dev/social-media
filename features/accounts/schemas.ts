@@ -96,6 +96,12 @@ export const accountCapabilitiesSchema = z.object({
   }),
 });
 
+/**
+ * Confirmation code of a Meta data-deletion request: 16 lower-case hex characters, made by
+ * the callback route. The public status page shows a `?code=` value only when it has this shape.
+ */
+export const metaConfirmationCodeSchema = z.string().regex(/^[0-9a-f]{16}$/);
+
 /** Form field of the Meta data-deletion callback. */
 export const metaDataDeletionSchema = z.object({
   signed_request: z.string().min(10).max(8192),

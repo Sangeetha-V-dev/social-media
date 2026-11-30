@@ -22,7 +22,7 @@ import {
 } from "../testing/test-env";
 
 import { FACEBOOK_LIMITS, FACEBOOK_SCOPES } from "./constants";
-import { facebookAdapter, verifyFacebookWebhookChallenge } from "./index";
+import { checkFacebookPageToken, facebookAdapter, verifyFacebookWebhookChallenge } from "./index";
 import { validateFacebookPost } from "./publish";
 import { subscribeFacebookPageWebhooks } from "./webhooks";
 
@@ -93,9 +93,14 @@ describe("facebook oauth", () => {
   });
 
   it("lists Pages with their own tokens and flags Pages the person cannot post to", async () => {
-    const { calls } = queueFetch(jsonResponse(fixture("me-accounts")));
+    const { calls } = queueFetch(jsonResponse({ id: "5000000000000001" }), jsonResponse(fixture("me-accounts")));
     const pages = await facebookAdapter.listConnectableAccounts(fakeTokenSet({ scopes: ["pages_manage_posts"] }));
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.url.pathname).toBe("/v27.0/me");
+    expect(calls[0]!.url.searchParams.get("fields")).toBe("id");
+    expect(calls[1]!.url.pathname).toBe("/v27.0/me/accounts");
+    // Every Page carries the login's app-scoped id: a data-deletion request is matched by it.
+    expect(pages.map((page) => page.metadata.metaUserId)).toEqual(["5000000000000001", "5000000000000001"]);
     expect(pages).toHaveLength(2);
     expect(pages[0]).toMatchObject({
       externalAccountId: PAGE,
@@ -108,6 +113,30 @@ describe("facebook oauth", () => {
     expect(pages[0]!.tokens).toMatchObject({ tokenType: "page", accessTokenExpiresAt: null, scopes: ["pages_manage_posts"] });
     expect(pages[1]!.unavailableReason).toMatch(/permission/);
     expect(JSON.stringify(pages)).not.toContain("FAKE-FB-PAGE-TOKEN");
+  });
+
+  it("still lists the Pages, without a login id, when /me cannot be read", async () => {
+    queueFetch(jsonResponse({ error: { message: "Temporarily unavailable", code: 2 } }, 500), jsonResponse(fixture("me-accounts")));
+    const pages = await facebookAdapter.listConnectableAccounts(fakeTokenSet());
+    expect(pages).toHaveLength(2);
+    expect(pages[0]!.metadata).not.toHaveProperty("metaUserId");
+  });
+
+  it("checks a Page token with one cheap read and reports a revoked token as an auth error", async () => {
+    const { calls } = queueFetch(jsonResponse({ id: PAGE }));
+    await expect(checkFacebookPageToken(ctx)).resolves.toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.method).toBe("GET");
+    expect(calls[0]!.url.pathname).toBe(`/v27.0/${PAGE}`);
+    expect(calls[0]!.url.searchParams.get("fields")).toBe("id");
+
+    queueFetch(jsonResponse({ error: { message: "Error validating access token.", type: "OAuthException", code: 190 } }, 400));
+    await expect(checkFacebookPageToken(ctx)).rejects.toMatchObject({ category: "auth", code: "190" });
+
+    queueFetch(timeoutError());
+    const network = await checkFacebookPageToken(ctx).catch((error: unknown) => error);
+    expect(network).toBeInstanceOf(SocialApiError);
+    expect((network as SocialApiError).category).not.toBe("auth");
   });
 });
 

@@ -6,15 +6,13 @@ import { isPlatformId, PLATFORM_IDS, type PlatformId } from "@/config/platforms"
 import { requireWorkspacePermission, type WorkspaceContext } from "@/lib/dal/workspace";
 import { logger } from "@/lib/logger";
 
-import { interactionsOf, timeseriesRowSchema, toMetricRecord, toPlatformComparison, toTimeseriesPoint } from "./mappers";
-import { addDays } from "./schemas";
+import { timeseriesRowSchema, toPlatformComparison, toTimeseriesPoint, topPostsResultSchema, toTopPosts } from "./mappers";
 import type {
   AnalyticsAccountDto,
   AnalyticsOverviewDto,
   AnalyticsRange,
   PlatformComparisonDto,
   TimeseriesPointDto,
-  TopPostDto,
   TopPostsDto,
 } from "./types";
 
@@ -26,10 +24,9 @@ import type {
  */
 
 const MAX_ACCOUNTS = 200;
-/** How many of the newest posts of the range are looked at for the "top posts" table. */
-export const TOP_POSTS_SCAN_LIMIT = 100;
+/** The most rows the "top posts" table can ask for (the database function caps at the same number). */
+export const TOP_POSTS_MAX_LIMIT = 100;
 export const TOP_POSTS_DEFAULT_LIMIT = 10;
-const POST_LABEL_LENGTH = 80;
 
 type Ctx = WorkspaceContext;
 
@@ -123,21 +120,11 @@ export async function getPlatformComparison(
   );
 }
 
-function postLabel(title: string | null | undefined, text: string | null | undefined): string {
-  const source = (title?.trim() || text?.trim() || "").replace(/\s+/g, " ");
-  if (source.length === 0) return "Untitled post";
-  return source.length > POST_LABEL_LENGTH ? `${source.slice(0, POST_LABEL_LENGTH - 1)}…` : source;
-}
-
-function one<T>(value: T | T[] | null | undefined): T | null {
-  if (Array.isArray(value)) return value[0] ?? null;
-  return value ?? null;
-}
-
 /**
  * Posts published in the range, ranked by reported interactions (likes + comments + shares
- * + saves) of their newest snapshot. Only the newest `TOP_POSTS_SCAN_LIMIT` posts of the
- * range are looked at; `truncated` says when there were more.
+ * + saves) of their newest snapshot. Every published post of the range takes part: the
+ * ranking is done in the database (`analytics_top_posts`), under Row Level Security.
+ * `accountIds` empty = every account. Ids of another workspace match nothing.
  */
 export async function listTopPosts(
   workspaceSlug: string,
@@ -146,70 +133,30 @@ export async function listTopPosts(
   limit: number = TOP_POSTS_DEFAULT_LIMIT,
 ): Promise<TopPostsDto> {
   const ctx = await requireWorkspacePermission(workspaceSlug, "analytics.read");
-  const safeLimit = Math.min(Math.max(Math.trunc(limit) || 1, 1), TOP_POSTS_SCAN_LIMIT);
+  const safeLimit = Math.min(Math.max(Math.trunc(limit) || 1, 1), TOP_POSTS_MAX_LIMIT);
 
-  let query = ctx.supabase
-    .from("post_variants")
-    .select(
-      `id, post_id, social_account_id, platform, published_at, external_post_url, content,
-       posts ( title, content ),
-       social_accounts ( display_name ),
-       analytics_snapshots ( snapshot_date, impressions, views, reach, likes, comments_count, shares, saves, clicks, followers, engagement_rate )`,
-    )
-    .eq("workspace_id", ctx.workspace.id)
-    .eq("status", "published")
-    .gte("published_at", `${range.from}T00:00:00.000Z`)
-    .lt("published_at", `${addDays(range.to, 1)}T00:00:00.000Z`)
-    .order("published_at", { ascending: false })
-    .order("id", { ascending: true })
-    // Newest snapshot of each post only.
-    .order("snapshot_date", { referencedTable: "analytics_snapshots", ascending: false })
-    .limit(1, { referencedTable: "analytics_snapshots" })
-    .limit(TOP_POSTS_SCAN_LIMIT + 1);
-  if (accountIds.length > 0) query = query.in("social_account_id", [...accountIds]);
-
-  const { data, error } = await query;
+  const { data, error } = await ctx.supabase.rpc("analytics_top_posts", {
+    p_workspace_id: ctx.workspace.id,
+    p_from: range.from,
+    p_to: range.to,
+    p_limit: safeLimit,
+    // Omitted = every account of the workspace. A filter is never widened to "all".
+    ...(accountIds.length > 0 ? { p_account_ids: [...accountIds] } : {}),
+  });
   if (error) {
     logger.error("Top posts query failed", { code: error.code, message: error.message });
     throw new Error("Top posts query failed");
   }
 
-  const truncated = data.length > TOP_POSTS_SCAN_LIMIT;
-  const scanned = data.slice(0, TOP_POSTS_SCAN_LIMIT);
-  let unmeasuredCount = 0;
-  const posts: TopPostDto[] = [];
+  // The function answers null to a caller the database does not see as a member (the
+  // membership was already checked above): nothing of the workspace is shown, like the
+  // time series, which is empty in that case.
+  if (data === null) return { posts: [], unmeasuredCount: 0 };
 
-  for (const row of scanned) {
-    const snapshot = one(row.analytics_snapshots);
-    if (!snapshot || !row.published_at || !isPlatformId(row.platform)) {
-      if (!snapshot) unmeasuredCount += 1;
-      continue;
-    }
-    const post = one(row.posts);
-    const metrics = toMetricRecord(snapshot);
-    posts.push({
-      variantId: row.id,
-      postId: row.post_id,
-      socialAccountId: row.social_account_id,
-      platform: row.platform,
-      accountName: one(row.social_accounts)?.display_name ?? "",
-      label: postLabel(post?.title, row.content ?? post?.content),
-      publishedAt: row.published_at,
-      externalPostUrl: row.external_post_url,
-      snapshotDate: snapshot.snapshot_date,
-      metrics,
-      interactions: interactionsOf(metrics),
-      engagementRate: snapshot.engagement_rate,
-    });
+  const parsed = topPostsResultSchema.safeParse(data);
+  if (!parsed.success) {
+    logger.error("Top posts have an unexpected shape", { issues: parsed.error.issues.length });
+    throw new Error("Top posts query failed");
   }
-
-  // Ranking at most TOP_POSTS_SCAN_LIMIT already-fetched rows; posts without interactions go last.
-  posts.sort(
-    (a, b) =>
-      (b.interactions ?? -1) - (a.interactions ?? -1) ||
-      b.publishedAt.localeCompare(a.publishedAt) ||
-      a.variantId.localeCompare(b.variantId),
-  );
-
-  return { posts: posts.slice(0, safeLimit), unmeasuredCount, truncated };
+  return toTopPosts(parsed.data);
 }

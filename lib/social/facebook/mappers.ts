@@ -47,6 +47,8 @@ export const facebookAccountsSchema = z.object({
 export function mapFacebookPage(
   page: z.infer<typeof facebookPageSchema>,
   userTokens: Pick<TokenSet, "scopes" | "obtainedAt">,
+  /** App-scoped id of the login that manages the Page; matched by Meta data-deletion requests. */
+  metaUserId: string | null = null,
 ): ConnectableAccount {
   const tasks = page.tasks ?? [];
   const hasTask = FACEBOOK_REQUIRED_PAGE_TASKS.some((task) => tasks.includes(task));
@@ -62,7 +64,11 @@ export function mapFacebookPage(
     username: null,
     avatarUrl: page.picture?.data?.url ?? null,
     profileUrl: page.link ?? `https://www.facebook.com/${page.id}`,
-    metadata: { category: page.category ?? null, tasks: tasks.join(",") },
+    metadata: {
+      category: page.category ?? null,
+      tasks: tasks.join(","),
+      ...(metaUserId ? { metaUserId } : {}),
+    },
     tokens: page.access_token
       ? {
           accessToken: new Secret(page.access_token),

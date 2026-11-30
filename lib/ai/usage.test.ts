@@ -14,6 +14,7 @@ import {
   parsePlanCreditLimits,
   recordGeneration,
   refundCredits,
+  tryConsumeCredits,
 } from "./usage";
 
 // The real admin client needs the secret key; these tests never create one.
@@ -28,7 +29,7 @@ type DbError = { code: string; message: string } | null;
 function mockClient(results: {
   insert?: { data: { id: string } | null; error: DbError };
   counter?: { data: { value: number } | null; error: DbError };
-  rpc?: { data: number | null; error: DbError };
+  rpc?: { data: unknown; error: DbError };
 }) {
   const calls = {
     from: [] as string[],
@@ -90,6 +91,10 @@ describe("recordGeneration", () => {
         output: { captions: ["A"] },
         usage: { inputTokens: 100, outputTokens: 20 },
         status: "succeeded",
+        latencyMs: 812.4,
+        finishReason: "stop",
+        providerRequestId: "req_123",
+        repaired: true,
       },
       client,
     );
@@ -112,6 +117,10 @@ describe("recordGeneration", () => {
         credits_used: 1,
         status: "succeeded",
         error_message: null,
+        latency_ms: 812,
+        finish_reason: "stop",
+        provider_request_id: "req_123",
+        repaired: true,
       },
     ]);
     expect(createAdminClientMock).not.toHaveBeenCalled();
@@ -139,8 +148,24 @@ describe("recordGeneration", () => {
       output_tokens: null,
       credits_used: 0,
       status: "failed",
+      // Nothing was reported: stored as missing, never as zero.
+      latency_ms: null,
+      finish_reason: null,
+      provider_request_id: null,
+      repaired: false,
     });
     expect((calls.insert[0] as { error_message: string }).error_message).toHaveLength(500);
+  });
+
+  it("stores a clean latency and a capped request ID", async () => {
+    const { client, calls } = mockClient({});
+    const base = { kind: "ideas", provider: "p", model: "m", promptVersion: "ideas.v1", input: {}, status: "succeeded" } as const;
+    await recordGeneration({ workspaceId: WORKSPACE_ID, userId: USER_ID }, { ...base, latencyMs: -5, providerRequestId: "r".repeat(900) }, client);
+    await recordGeneration({ workspaceId: WORKSPACE_ID, userId: USER_ID }, { ...base, latencyMs: Number.NaN, finishReason: "other" }, client);
+
+    expect(calls.insert[0]).toMatchObject({ latency_ms: 0 });
+    expect((calls.insert[0] as { provider_request_id: string }).provider_request_id).toHaveLength(200);
+    expect(calls.insert[1]).toMatchObject({ latency_ms: null, finish_reason: "other", provider_request_id: null });
   });
 
   it("charges nothing for sentiment classification", async () => {
@@ -189,6 +214,10 @@ describe("recordGeneration", () => {
       usage: result.usage,
       creditsUsed: 1,
       status: "succeeded",
+      latencyMs: result.latencyMs,
+      finishReason: "stop",
+      providerRequestId: null,
+      repaired: false,
     });
   });
 });
@@ -215,6 +244,15 @@ describe("generationRecordFromError", () => {
     const error = new AIError("timeout", "Too slow.");
     error.context = context;
     expect(generationRecordFromError(error, {})?.status).toBe("failed");
+  });
+
+  it("keeps the provider's request ID of a failed call", () => {
+    const error = new AIError("truncated", "Cut off.", { requestId: "req_failed" });
+    error.context = context;
+    expect(generationRecordFromError(error, {})).toMatchObject({ providerRequestId: "req_failed" });
+    const unknown = new AIError("timeout", "Too slow.");
+    unknown.context = context;
+    expect(generationRecordFromError(unknown, {})).toMatchObject({ providerRequestId: null });
   });
 
   it("returns null when the provider was never reached", () => {
@@ -278,6 +316,76 @@ describe("credits", () => {
     await expect(checkCredits(WORKSPACE_ID, { aiCreditsPerMonth: 5 }, { client, now })).rejects.toThrow(
       "AI credit usage could not be read.",
     );
+  });
+
+  describe("tryConsumeCredits", () => {
+    const answer = (data: unknown) => mockClient({ rpc: { data, error: null } });
+
+    it("checks and consumes in one database call for the trusted workspace", async () => {
+      const { client, calls } = answer({ allowed: true, used: 8, limit: 20, remaining: 12 });
+      const result = await tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 20 }, { client, now });
+
+      expect(result).toEqual({ allowed: true, used: 8, limit: 20, remaining: 12, periodStart: "2026-03-01" });
+      expect(calls.rpc).toEqual([["consume_ai_credits", { p_workspace_id: WORKSPACE_ID, p_amount: 1, p_limit: 20 }]]);
+      // No separate read of the counter: the check is the function's.
+      expect(calls.from).toEqual([]);
+    });
+
+    it("passes the cost of the call", async () => {
+      const { client, calls } = answer({ allowed: true, used: 3, limit: 20, remaining: 17 });
+      await tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 20 }, { client, cost: 3 });
+      expect(calls.rpc[0]?.[1]).toMatchObject({ p_amount: 3 });
+    });
+
+    it("reports a refusal without throwing", async () => {
+      const { client } = answer({ allowed: false, used: 20, limit: 20, remaining: 0 });
+      expect(await tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 20 }, { client, now })).toEqual({
+        allowed: false,
+        used: 20,
+        limit: 20,
+        remaining: 0,
+        periodStart: "2026-03-01",
+      });
+    });
+
+    it("sends no limit for an unlimited plan", async () => {
+      const { client, calls } = answer({ allowed: true, used: 100_000, limit: null, remaining: null });
+      const result = await tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: null }, { client, now });
+
+      expect(result).toMatchObject({ allowed: true, limit: null, remaining: null });
+      expect(calls.rpc[0]?.[1]).toEqual({ p_workspace_id: WORKSPACE_ID, p_amount: 1 });
+    });
+
+    it("sends a zero limit as zero, not as unlimited", async () => {
+      const { client, calls } = answer({ allowed: false, used: 0, limit: 0, remaining: 0 });
+      expect((await tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 0 }, { client })).allowed).toBe(false);
+      expect(calls.rpc[0]?.[1]).toMatchObject({ p_limit: 0 });
+    });
+
+    it("rejects a negative or fractional cost before calling the database", async () => {
+      const { client, calls } = answer({ allowed: true, used: 0, limit: 5, remaining: 5 });
+      await expect(tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 5 }, { client, cost: -1 })).rejects.toBeInstanceOf(AIError);
+      await expect(tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 5 }, { client, cost: 1.5 })).rejects.toBeInstanceOf(AIError);
+      expect(calls.rpc).toHaveLength(0);
+    });
+
+    it("fails closed when the database refuses or answers with something else", async () => {
+      const refused = mockClient({ rpc: { data: null, error: { code: "42501", message: "denied" } } }).client;
+      await expect(tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 5 }, { client: refused })).rejects.toThrow(
+        "AI credit usage could not be updated.",
+      );
+      for (const data of [null, 7, { allowed: "yes", used: 1, limit: 5, remaining: 4 }, { allowed: true, used: -1, limit: 5, remaining: 4 }]) {
+        await expect(tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 5 }, { client: answer(data).client })).rejects.toThrow(
+          "AI credit usage could not be updated.",
+        );
+      }
+    });
+
+    it("creates the admin client itself when none is passed", async () => {
+      createAdminClientMock.mockReturnValue(answer({ allowed: true, used: 1, limit: 5, remaining: 4 }).client);
+      await tryConsumeCredits(WORKSPACE_ID, { aiCreditsPerMonth: 5 });
+      expect(createAdminClientMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("consumes credits through the increment_usage RPC", async () => {

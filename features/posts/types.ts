@@ -89,6 +89,15 @@ export type PublishTargetDto = {
 
 export type PostAuthorDto = { id: string; name: string | null; avatarUrl: string | null };
 
+/** Why an approver sent the post back. Kept until the post is submitted again. */
+export type PostRejectionDto = {
+  /** Untrusted text written by a member: render as text only. */
+  reason: string;
+  /** Null when that member has left. */
+  by: PostAuthorDto | null;
+  at: string | null;
+};
+
 /** The target of one variant as lists and the detail page show it. */
 export type PostTargetSummaryDto = {
   variantId: string;
@@ -165,6 +174,11 @@ export type PostDto = {
   isOwn: boolean;
   approvedBy: PostAuthorDto | null;
   approvedAt: string | null;
+  /**
+   * Set while the post is a draft that was sent back, and only for its author and for
+   * members who may approve posts. Null for everybody else.
+   */
+  rejection: PostRejectionDto | null;
   scheduledAt: string | null;
   /** IANA zone chosen when the post was scheduled. */
   timezone: string | null;

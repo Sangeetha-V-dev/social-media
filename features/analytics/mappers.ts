@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import type { PlatformId } from "@/config/platforms";
+import { isPlatformId, type PlatformId } from "@/config/platforms";
 
 import type { CsvCell } from "./csv";
 import {
@@ -11,6 +11,8 @@ import {
   type MetricRecord,
   type PlatformComparisonDto,
   type TimeseriesPointDto,
+  type TopPostDto,
+  type TopPostsDto,
 } from "./types";
 
 /**
@@ -206,6 +208,76 @@ export function toPlatformComparison(
     interactions: interactionsOf(totals),
     engagementRate: meanPresent(points.map((point) => point.engagementRate)),
   };
+}
+
+/** One ranked post of the `analytics_top_posts` database function. */
+const topPostRowSchema = z.object({
+  variant_id: z.string().min(1),
+  post_id: z.string().min(1),
+  social_account_id: z.string().min(1),
+  platform: z.string(),
+  account_name: z.string().nullable(),
+  title: z.string().nullable(),
+  text: z.string().nullable(),
+  published_at: z.string().min(1),
+  external_post_url: z.string().nullable(),
+  snapshot_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  impressions: nullableNumber,
+  views: nullableNumber,
+  reach: nullableNumber,
+  likes: nullableNumber,
+  comments_count: nullableNumber,
+  shares: nullableNumber,
+  saves: nullableNumber,
+  clicks: nullableNumber,
+  followers: nullableNumber,
+  engagement_rate: nullableNumber,
+  interactions: nullableNumber,
+});
+
+/** The whole result. The function returns null to a caller who is not a member. */
+export const topPostsResultSchema = z.object({
+  published_count: z.number().int().nonnegative(),
+  unmeasured_count: z.number().int().nonnegative(),
+  posts: z.array(topPostRowSchema),
+});
+
+export type TopPostsResult = z.infer<typeof topPostsResultSchema>;
+
+const POST_LABEL_LENGTH = 80;
+
+/** The post's title, or the start of its text, on one line. */
+export function postLabel(title: string | null | undefined, text: string | null | undefined): string {
+  const source = (title?.trim() || text?.trim() || "").replace(/\s+/g, " ");
+  if (source.length === 0) return "Untitled post";
+  return source.length > POST_LABEL_LENGTH ? `${source.slice(0, POST_LABEL_LENGTH - 1)}…` : source;
+}
+
+/**
+ * The ranked rows as the table shows them, in the database's order. `interactions` is the
+ * number the database ranked by; it is not computed again here. A row of a platform this
+ * build does not know is left out.
+ */
+export function toTopPosts(result: TopPostsResult): TopPostsDto {
+  const posts: TopPostDto[] = [];
+  for (const row of result.posts) {
+    if (!isPlatformId(row.platform)) continue;
+    posts.push({
+      variantId: row.variant_id,
+      postId: row.post_id,
+      socialAccountId: row.social_account_id,
+      platform: row.platform,
+      accountName: row.account_name ?? "",
+      label: postLabel(row.title, row.text),
+      publishedAt: row.published_at,
+      externalPostUrl: row.external_post_url,
+      snapshotDate: row.snapshot_date,
+      metrics: toMetricRecord(row),
+      interactions: row.interactions,
+      engagementRate: row.engagement_rate,
+    });
+  }
+  return { posts, unmeasuredCount: result.unmeasured_count };
 }
 
 export const EXPORT_HEADERS = [

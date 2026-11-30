@@ -22,11 +22,12 @@ import { youtubePushTopic } from "./constants";
  */
 
 /**
- * The `hub.secret` to send when subscribing. There is no environment variable for it, so it
- * is derived from the Google client secret (a one-way HMAC; the client secret is not exposed).
- * Returns null when Google is not configured.
+ * The `hub.secret` to send when subscribing: `YOUTUBE_PUSH_SECRET` when set, otherwise a
+ * value derived from the Google client secret (a one-way HMAC; the client secret is not
+ * exposed). Returns null when neither is configured.
  */
 export function getYouTubePushSecret(): string | null {
+  if (env.YOUTUBE_PUSH_SECRET) return env.YOUTUBE_PUSH_SECRET;
   const clientSecret = env.GOOGLE_CLIENT_SECRET;
   if (!clientSecret) return null;
   return createHmac("sha256", clientSecret).update("youtube-push-hub-secret-v1", "utf8").digest("hex");

@@ -48,6 +48,25 @@ export function PostDetail({ post, timezone }: PostDetailProps) {
           <StatusBadge domain="post" status={post.status} />
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
+          {post.rejection ? (
+            <section
+              aria-labelledby="rejection-heading"
+              className="flex flex-col gap-1 rounded-control border border-warning bg-warning-soft px-3 py-2"
+            >
+              <h3 id="rejection-heading" className="text-sm font-semibold text-text">
+                Sent back for changes
+              </h3>
+              {/* Written by a member: plain text only. */}
+              <p className="text-sm wrap-anywhere whitespace-pre-wrap text-text">{post.rejection.reason}</p>
+              {post.rejection.by?.name || post.rejection.at ? (
+                <p className="text-xs text-muted">
+                  {post.rejection.by?.name ? `By ${post.rejection.by.name}` : "Sent back"}
+                  {post.rejection.at ? ` on ${formatInTimeZone(new Date(post.rejection.at), timezone)}` : ""}
+                </p>
+              ) : null}
+            </section>
+          ) : null}
+
           {post.content.trim().length > 0 ? (
             <p className="text-sm wrap-anywhere whitespace-pre-wrap text-text">{post.content}</p>
           ) : (

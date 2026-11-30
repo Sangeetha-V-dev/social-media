@@ -22,6 +22,43 @@ function singleLine(value: string): string {
   return value.replace(LINE_BREAKS, " ").trim();
 }
 
+export type NotificationEmailInput = {
+  to: string;
+  appName: string;
+  /** The notification's title; becomes the subject. */
+  title: string;
+  /** A short summary. Never a token, and never the full text of a private message. */
+  body: string | null;
+  /** Absolute https link into the app, or null. */
+  actionUrl: string | null;
+};
+
+/** The email form of an in-app notification (`notify()` with `email: true`). */
+export function notificationEmail(input: NotificationEmailInput): EmailMessage {
+  const title = singleLine(input.title);
+  const appName = singleLine(input.appName);
+  const body = input.body?.trim() ?? "";
+
+  const text = [
+    title,
+    ...(body ? ["", body] : []),
+    ...(input.actionUrl ? ["", `Open in ${appName}:`, input.actionUrl] : []),
+    "",
+    `You can choose which emails ${appName} sends you in Settings, under Notifications.`,
+  ].join("\n");
+
+  const html = [
+    `<p><strong>${escapeHtml(title)}</strong></p>`,
+    ...(body ? [`<p>${escapeHtml(body)}</p>`] : []),
+    ...(input.actionUrl
+      ? [`<p><a href="${escapeHtml(input.actionUrl)}">Open in ${escapeHtml(appName)}</a></p>`]
+      : []),
+    `<p>You can choose which emails ${escapeHtml(appName)} sends you in Settings, under Notifications.</p>`,
+  ].join("\n");
+
+  return { to: input.to, subject: `${appName}: ${title}`, text, html };
+}
+
 export type InvitationEmailInput = {
   to: string;
   appName: string;

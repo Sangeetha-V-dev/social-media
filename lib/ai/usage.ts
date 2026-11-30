@@ -8,7 +8,7 @@ import type { Json } from "@/types/database.types";
 
 import { AIError, type AIErrorCode } from "./errors";
 import type { AIFeatureResult } from "./features";
-import { AI_CREDIT_COSTS, type AIGenerationKind, type AIUsage } from "./types";
+import { AI_CREDIT_COSTS, type AIFinishReason, type AIGenerationKind, type AIUsage } from "./types";
 
 /**
  * AI credits (`usage_counters`, metric `ai_credits`) and the `ai_generations` log.
@@ -43,6 +43,13 @@ export type GenerationRecord = {
   readonly creditsUsed?: number;
   readonly status: GenerationStatus;
   readonly errorMessage?: string | null;
+  /** Wall-clock time of the provider call. Left empty when the provider was never reached. */
+  readonly latencyMs?: number | null;
+  readonly finishReason?: AIFinishReason | null;
+  /** The provider's own request ID, for a support request to the provider. */
+  readonly providerRequestId?: string | null;
+  /** True when the first output was malformed and the repair attempt produced the result. */
+  readonly repaired?: boolean;
 };
 
 /** A successful feature result as an `ai_generations` row. */
@@ -57,11 +64,16 @@ export function generationRecordFromResult(result: AIFeatureResult<AIGenerationK
     usage: result.usage,
     creditsUsed: result.credits,
     status: "succeeded",
+    latencyMs: result.latencyMs,
+    finishReason: result.finishReason,
+    providerRequestId: result.requestId,
+    repaired: result.repaired,
   };
 }
 
 const AI_CREDITS_METRIC = "ai_credits";
 const MAX_ERROR_MESSAGE_CHARS = 500;
+const MAX_REQUEST_ID_CHARS = 200;
 
 /** Inserts one `ai_generations` row and returns its ID. */
 export async function recordGeneration(
@@ -86,6 +98,13 @@ export async function recordGeneration(
       credits_used: creditsUsed,
       status: record.status,
       error_message: record.errorMessage?.slice(0, MAX_ERROR_MESSAGE_CHARS) ?? null,
+      latency_ms:
+        typeof record.latencyMs === "number" && Number.isFinite(record.latencyMs)
+          ? Math.max(0, Math.round(record.latencyMs))
+          : null,
+      finish_reason: record.finishReason ?? null,
+      provider_request_id: record.providerRequestId?.slice(0, MAX_REQUEST_ID_CHARS) ?? null,
+      repaired: record.repaired ?? false,
     })
     .select("id")
     .single();
@@ -117,6 +136,7 @@ export function generationRecordFromError(error: AIError, input: Json): Generati
     creditsUsed: 0,
     status: BLOCKED_CODES.has(error.code) ? "blocked" : "failed",
     errorMessage: `${error.code}: ${error.message}`,
+    providerRequestId: error.requestId,
   };
 }
 
@@ -162,10 +182,9 @@ export type CreditCheckOptions = {
 };
 
 /**
- * Whether the workspace can spend `cost` more credits this month. Read-only.
- *
- * Check and `consumeCredits` are two statements, so parallel requests can overshoot the
- * limit by a few credits. The per-user rate limit keeps that small.
+ * Whether the workspace can spend `cost` more credits this month. Read-only: use it to show
+ * the balance and to disable a button. It does not reserve anything, so it is not the check
+ * that guards a call; that is `tryConsumeCredits`.
  */
 export async function checkCredits(
   workspaceId: string,
@@ -207,13 +226,73 @@ async function incrementCredits(workspaceId: string, amount: number, client: Adm
   return data;
 }
 
+const consumeResultSchema = z.object({
+  allowed: z.boolean(),
+  used: z.number().int().nonnegative(),
+  limit: z.number().int().nonnegative().nullable(),
+  remaining: z.number().int().nonnegative().nullable(),
+});
+
+export type CreditConsumeOptions = {
+  /** Credits the call costs. Default 1. */
+  readonly cost?: number;
+  readonly now?: Date;
+  readonly client?: AdminSupabaseClient;
+};
+
+/**
+ * Checks the monthly limit and takes the credits in one database transaction
+ * (`consume_ai_credits`, which locks the workspace's counter): parallel requests cannot spend
+ * past the limit together.
+ *
+ * - `allowed: false`: nothing was taken; `used` is the unchanged total.
+ * - `allowed: true`: the credits are taken. Give them back with `refundCredits` when the call
+ *   then fails.
+ *
+ * Call it before the provider. Throws when the database cannot be reached: without an
+ * answer, the call must not go ahead.
+ */
+export async function tryConsumeCredits(
+  workspaceId: string,
+  planLimits: PlanCreditLimits,
+  options: CreditConsumeOptions = {},
+): Promise<CreditCheck> {
+  const client = options.client ?? createAdminClient();
+  const cost = options.cost ?? 1;
+  assertCreditAmount(cost);
+  const limit = planLimits.aiCreditsPerMonth;
+
+  const { data, error } = await client.rpc("consume_ai_credits", {
+    p_workspace_id: workspaceId,
+    p_amount: cost,
+    // Left out for an unlimited plan: the function's default is "no limit".
+    ...(limit === null ? {} : { p_limit: limit }),
+  });
+  const parsed = error === null ? consumeResultSchema.safeParse(data) : null;
+  if (error !== null || parsed === null || !parsed.success) {
+    logger.error("ai.usage.credit_consume_failed", { code: error?.code });
+    throw new Error("AI credit usage could not be updated.");
+  }
+
+  return {
+    allowed: parsed.data.allowed,
+    used: parsed.data.used,
+    limit: parsed.data.limit,
+    remaining: parsed.data.remaining,
+    periodStart: currentUsagePeriodStart(options.now),
+  };
+}
+
 function assertCreditAmount(amount: number): void {
   if (!Number.isInteger(amount) || amount < 0) {
     throw new AIError("input_rejected", "A credit amount must be a whole number that is not negative.");
   }
 }
 
-/** Adds `amount` credits to this month's counter. Returns the new total. */
+/**
+ * Adds `amount` credits to this month's counter without looking at the plan limit. Returns
+ * the new total. For a call a user asked for, use `tryConsumeCredits`.
+ */
 export async function consumeCredits(
   workspaceId: string,
   amount: number,

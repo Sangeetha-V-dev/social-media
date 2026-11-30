@@ -112,9 +112,8 @@ export type TopPostDto = {
 };
 
 export type TopPostsDto = {
+  /** The best posts of the range, best first. Every published post of the range was compared. */
   posts: TopPostDto[];
   /** Posts published in the range that have no snapshot yet (not listed). */
   unmeasuredCount: number;
-  /** True when more posts were published in the range than the query looks at. */
-  truncated: boolean;
 };

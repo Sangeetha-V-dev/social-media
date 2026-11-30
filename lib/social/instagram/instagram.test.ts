@@ -118,13 +118,18 @@ describe("instagram oauth", () => {
         username: "fake_bakery_test",
         avatarUrl: "https://cdn.example.test/fake-ig-1.jpg",
         profileUrl: "https://www.instagram.com/fake_bakery_test/",
-        metadata: { accountType: "Business" },
+        // The app-scoped id is kept so a Meta data-deletion request can find the account.
+        metadata: { accountType: "Business", metaUserId: "9000000000000001" },
         tokens: null,
         unavailableReason: null,
       },
     ]);
+    expect(calls[0]!.url.searchParams.get("fields")?.split(",")).toEqual(expect.arrayContaining(["id", "user_id"]));
     queueFetch(jsonResponse({ user_id: "1", username: "creator_test", account_type: "Media_Creator" }));
-    expect((await instagramAdapter.listConnectableAccounts(fakeTokenSet()))[0]).toMatchObject({ accountType: "creator", displayName: "creator_test" });
+    const creator = (await instagramAdapter.listConnectableAccounts(fakeTokenSet()))[0];
+    expect(creator).toMatchObject({ accountType: "creator", displayName: "creator_test" });
+    // No app-scoped id in the answer: nothing is invented.
+    expect(creator?.metadata).toEqual({ accountType: "Media_Creator" });
   });
 });
 

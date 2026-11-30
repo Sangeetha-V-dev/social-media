@@ -195,6 +195,8 @@ const baseSchema = z.object({
   // YouTube (Google OAuth)
   GOOGLE_CLIENT_ID: optionalString,
   GOOGLE_CLIENT_SECRET: optionalString,
+  /** `hub.secret` of YouTube push subscriptions. When unset it is derived from the client secret. */
+  YOUTUBE_PUSH_SECRET: z.string().min(32, "Must be at least 32 characters").optional(),
 
   // X, Pinterest, Reddit
   X_CLIENT_ID: optionalString,

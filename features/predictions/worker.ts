@@ -124,7 +124,13 @@ export type PredictionTrainStore = {
   getModelState(account: TrainAccount): Promise<ModelState>;
   /** Returns the id of the new row. */
   insertModel(account: TrainAccount, model: ModelInsert): Promise<string>;
-  setModelStatus(account: TrainAccount, modelId: string, status: "active" | "retired"): Promise<void>;
+  /** Takes the account's active model out of service (its data aged out of the window). */
+  retireModel(account: TrainAccount, modelId: string): Promise<void>;
+  /**
+   * Retires the account's active model and activates this one, in one transaction
+   * (database function `promote_prediction_model`). When it fails, nothing has changed.
+   */
+  promoteModel(account: TrainAccount, modelId: string): Promise<void>;
   /** Refreshes an existing `insufficient_data` row instead of adding a version every night. */
   refreshInsufficientModel(
     account: TrainAccount,
@@ -332,7 +338,7 @@ export async function runTrainPredictions(ctx: CronJobContext, deps: TrainPredic
     if (result.status === "insufficient_data") {
       // A model whose data has aged out of the window is not left answering.
       if (state.active) {
-        await store.setModelStatus(account, state.active.id, "retired");
+        await store.retireModel(account, state.active.id);
         stats.modelsRetiredStale += 1;
       }
       const patch = { trainedAt, trainingSampleSize: result.training_sample_size, trainingRange };
@@ -363,7 +369,7 @@ export async function runTrainPredictions(ctx: CronJobContext, deps: TrainPredic
       return;
     }
 
-    // Stored first as `retired`, so there is never a moment with two active versions.
+    // Stored as `retired`: a version becomes active only through the promotion below.
     const modelId = await store.insertModel(account, {
       version: (state.latest?.version ?? 0) + 1,
       status: "retired",
@@ -383,14 +389,9 @@ export async function runTrainPredictions(ctx: CronJobContext, deps: TrainPredic
       return;
     }
 
-    if (state.active) await store.setModelStatus(account, state.active.id, "retired");
-    try {
-      await store.setModelStatus(account, modelId, "active");
-    } catch (error) {
-      // Put the previous version back rather than leave the account without a model.
-      if (state.active) await store.setModelStatus(account, state.active.id, "active");
-      throw error;
-    }
+    // One transaction in the database: the account never has two active versions, and never
+    // none. When it fails, the previous version is still the active one.
+    await store.promoteModel(account, modelId);
     stats.modelsPromoted += 1;
   };
 
@@ -584,14 +585,33 @@ export function createSupabaseTrainStore(admin: AdminSupabaseClient): Prediction
       return data.id;
     },
 
-    async setModelStatus(account, modelId, status) {
+    async retireModel(account, modelId) {
       const { error } = await admin
         .from("prediction_models")
-        .update({ status })
+        .update({ status: "retired" })
         .eq("id", modelId)
         .eq("workspace_id", account.workspaceId)
-        .eq("social_account_id", account.id);
-      if (error) throw new StoreError("set model status", error.code);
+        .eq("social_account_id", account.id)
+        .eq("status", "active");
+      if (error) throw new StoreError("retire model", error.code);
+    },
+
+    async promoteModel(account, modelId) {
+      // The function takes only the model id, so the row is first checked to belong to this
+      // account and workspace (both come from the accounts query, not from input).
+      const { data: model, error: findError } = await admin
+        .from("prediction_models")
+        .select("id")
+        .eq("id", modelId)
+        .eq("workspace_id", account.workspaceId)
+        .eq("social_account_id", account.id)
+        .eq("model_type", MODEL_TYPE)
+        .maybeSingle();
+      if (findError) throw new StoreError("find model to promote", findError.code);
+      if (!model) throw new StoreError("find model to promote", "not_found");
+
+      const { error } = await admin.rpc("promote_prediction_model", { p_model_id: model.id });
+      if (error) throw new StoreError("promote model", error.code);
     },
 
     async refreshInsufficientModel(account, modelId, patch) {

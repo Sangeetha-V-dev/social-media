@@ -141,9 +141,28 @@ export type WebhookEventRow = {
   platform: string;
   payload: Json;
   status?: string;
+  /** How often processing this event has failed so far. */
+  attempts?: number;
 };
 
-const EVENT_COLUMNS = "id, platform, payload, status";
+const EVENT_COLUMNS = "id, platform, payload, status, attempts";
+
+/**
+ * Retries of a stored event that failed: wait 5 minutes, 30 minutes, 2 hours, then 6 hours.
+ * After `maxAttempts` failures the event stays `failed` and is not tried again.
+ */
+export const WEBHOOK_RETRY = {
+  maxAttempts: 5,
+  backoffMs: [5 * 60_000, 30 * 60_000, 2 * 3_600_000, 6 * 3_600_000],
+} as const;
+
+/** When an event that has now failed `attempts` times may be tried again. Null = never. */
+export function nextWebhookAttemptAt(attempts: number, now: Date): Date | null {
+  if (attempts >= WEBHOOK_RETRY.maxAttempts) return null;
+  const index = Math.min(Math.max(attempts, 1), WEBHOOK_RETRY.backoffMs.length) - 1;
+  const delay = WEBHOOK_RETRY.backoffMs[index];
+  return delay === undefined ? null : new Date(now.getTime() + delay);
+}
 
 type WebhookEventInsert = Database["public"]["Tables"]["webhook_events"]["Insert"];
 
@@ -258,7 +277,8 @@ function failureText(error: unknown): string {
  * event: comments and messages are upserted on their external ids.
  *
  * - An event for an account that is not connected (or was disconnected) is `ignored`.
- * - A database problem marks the event `failed`; the sync job retries it.
+ * - A database problem marks the event `failed` and counts the attempt; the sync job retries
+ *   it with a growing delay and gives up after `WEBHOOK_RETRY.maxAttempts` failures.
  * - Never throws.
  */
 export async function processWebhookEvent(
@@ -273,12 +293,16 @@ export async function processWebhookEvent(
     status: ProcessOutcome["status"],
     extra: { workspaceId?: string | null; socialAccountId?: string | null; errorMessage?: string | null } = {},
   ) => {
+    const attempts = (eventRow.attempts ?? 0) + 1;
     const { error } = await admin
       .from("webhook_events")
       .update({
         status,
         error_message: extra.errorMessage ?? null,
         processed_at: status === "failed" ? null : now.toISOString(),
+        ...(status === "failed"
+          ? { attempts, next_attempt_at: nextWebhookAttemptAt(attempts, now)?.toISOString() ?? null }
+          : { next_attempt_at: null }),
         ...(extra.workspaceId ? { workspace_id: extra.workspaceId } : {}),
         ...(extra.socialAccountId ? { social_account_id: extra.socialAccountId } : {}),
       })
@@ -353,9 +377,9 @@ export const SYNC_ENGAGEMENT = {
   /** Events older than this are not retried: the platforms stop redelivering after 36 hours too. */
   retryMaxAgeMs: 36 * 3_600_000,
   /**
-   * Accounts read per run, least recently synced first. The time budget, not this number, is
-   * what normally ends a run; it is high so that accounts which keep failing (and so stay at
-   * the front) cannot keep the others from being reached.
+   * Accounts read per run, least recently attempted first (`engagement_sync_attempted_at`).
+   * Every attempt is recorded, failed or not, so an account that keeps failing goes to the
+   * back like any other. The time budget, not this number, is what normally ends a run.
    */
   accountBatch: 1000,
   /** Recent posts whose comments are polled on platforms that list comments per post. */
@@ -387,10 +411,15 @@ async function retryStoredEvents(
   const stale = new Date(now.getTime() - SYNC_ENGAGEMENT.staleReceivedMs).toISOString();
   const oldest = new Date(now.getTime() - SYNC_ENGAGEMENT.retryMaxAgeMs).toISOString();
 
+  // A failed event waits for its back-off and is left alone once it has used its attempts.
+  const dueFailure =
+    `and(status.eq.failed,attempts.lt.${WEBHOOK_RETRY.maxAttempts},` +
+    `or(next_attempt_at.is.null,next_attempt_at.lte."${now.toISOString()}"))`;
+
   let query = admin
     .from("webhook_events")
     .select(EVENT_COLUMNS)
-    .or(`status.eq.failed,and(status.eq.received,received_at.lt."${stale}")`)
+    .or(`${dueFailure},and(status.eq.received,received_at.lt."${stale}")`)
     .gt("received_at", oldest)
     .order("received_at", { ascending: true })
     .limit(SYNC_ENGAGEMENT.retryBatch);
@@ -553,13 +582,15 @@ async function syncAccount(
 /**
  * The `sync-engagement` cron job (every 5 minutes):
  *
- * 1. Retries stored webhook events that failed, or were stored but never processed.
- * 2. Polls each connected account, least recently synced first: comments (the only source for
- *    YouTube; a fallback for the webhook platforms) and Messenger / Instagram conversations.
- *    The cursor is the newest row already stored, so a run reads only what is new.
+ * 1. Retries stored webhook events that failed (with back-off, a limited number of times), or
+ *    were stored but never processed.
+ * 2. Polls each connected account, least recently attempted first: comments (the only source
+ *    for YouTube; a fallback for the webhook platforms) and Messenger / Instagram
+ *    conversations. The cursor is the newest row already stored, so a run reads only what is new.
  *
  * Stops taking new work when the time budget is used. One account failing never stops the
- * others, and only a successful poll updates `social_accounts.last_synced_at`.
+ * others. Every poll, failed or not, sets `engagement_sync_attempted_at`; only a successful
+ * one sets `engagement_synced_at` and `social_accounts.last_synced_at`.
  * Idempotent: overlapping runs write the same rows once.
  */
 export async function runSyncEngagement(ctx: CronJobContext, deps: EngagementDeps = {}): Promise<CronJobStats> {
@@ -589,7 +620,7 @@ export async function runSyncEngagement(ctx: CronJobContext, deps: EngagementDep
     .select("id, workspace_id, platform, external_account_id, capabilities")
     .in("status", ["active", "expiring_soon"])
     .in("platform", platforms)
-    .order("last_synced_at", { ascending: true, nullsFirst: true })
+    .order("engagement_sync_attempted_at", { ascending: true, nullsFirst: true })
     .order("id", { ascending: true })
     .limit(SYNC_ENGAGEMENT.accountBatch);
   if (deps.accountIds) query = query.in("id", [...deps.accountIds]);
@@ -607,21 +638,34 @@ export async function runSyncEngagement(ctx: CronJobContext, deps: EngagementDep
     }
     if (!isPlatformId(row.platform)) continue;
     stats.accounts += 1;
+    const attemptedAt = now.toISOString();
+    const touch = async (patch: Database["public"]["Tables"]["social_accounts"]["Update"]) => {
+      const { error: touchError } = await admin
+        .from("social_accounts")
+        .update(patch)
+        .eq("id", row.id)
+        .eq("workspace_id", row.workspace_id);
+      if (touchError) logger.warn("engagement.sync.touch_failed", { code: touchError.code });
+    };
     try {
       const result = await syncAccount(admin, row, row.platform, deps, outOfTime);
       stats.comments += result.comments;
       stats.messages += result.messages;
-      if (!result.polled) continue;
-      // Only a sync that worked is recorded: the accounts page shows this time as "last synced".
-      // An account that keeps failing stays at the front and is tried again on the next run.
-      const { error: touchError } = await admin
-        .from("social_accounts")
-        .update({ last_synced_at: now.toISOString() })
-        .eq("id", row.id)
-        .eq("workspace_id", row.workspace_id);
-      if (touchError) logger.warn("engagement.sync.touch_failed", { code: touchError.code });
+      if (!result.polled) {
+        // Nothing to ask the platform for: still an attempt, so the account leaves the front.
+        await touch({ engagement_sync_attempted_at: attemptedAt });
+        continue;
+      }
+      // Only a sync that worked moves `last_synced_at`: the accounts page shows it as "last synced".
+      await touch({
+        engagement_sync_attempted_at: attemptedAt,
+        engagement_synced_at: attemptedAt,
+        last_synced_at: attemptedAt,
+      });
     } catch (error) {
       stats.accountsFailed += 1;
+      // The attempt is recorded so that this account does not stay first in every run.
+      await touch({ engagement_sync_attempted_at: attemptedAt });
       logger.warn("engagement.sync.account_failed", {
         runId: ctx.runId,
         socialAccountId: row.id,

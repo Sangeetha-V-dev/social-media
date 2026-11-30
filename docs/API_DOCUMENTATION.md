@@ -223,11 +223,11 @@ Upload is a three-step flow so the file never passes through Vercel:
 | Action | Permission | Input | Result | Notes |
 |---|---|---|---|---|
 | `createPostAction` | `posts.create` | `content`, `linkUrl?`, `title?`, `accountIds[]`, `variants[]` (`accountId`, `content?`, `platformOptions`), `media[]` (`assetId`, `position`, `altText?`, `variantAccountId?`) | `{ postId }` | Creates post, variants, media in one transaction (RPC). Status `draft`. Audit. |
-| `updatePostAction` | `posts.edit_own` / `posts.edit_any` | `postId` + same fields | `PostDto` | Allowed in `draft`, `pending_approval`, `approved`, `scheduled` (not while `publishing`). Editing a scheduled post re-validates it. Audit. |
+| `updatePostAction` | `posts.edit_own` / `posts.edit_any` | `postId` + same fields, `expectedUpdatedAt?` | `SavedPostDto` | Allowed in `draft`, `pending_approval`, `approved`, `scheduled` (not while `publishing`). Editing a scheduled post re-validates it. Post, variants and media are saved in one transaction (RPC `update_post_with_variants`); a stale `expectedUpdatedAt` gives `CONFLICT`. Audit. |
 | `validatePostAction` | `posts.create` | `postId` | `ValidationIssue[]` per variant | Runs each adapter's `validatePost`. Read-only. |
 | `submitForApprovalAction` | `posts.create` | `postId`, `scheduledAt?`, `timezone?` | `void` | Status → `pending_approval`; notifies approvers. Audit. |
 | `approvePostAction` | `posts.approve` | `postId` | `void` | Status → `approved`, or straight to `scheduled` when a time was requested. Audit. |
-| `rejectPostAction` | `posts.approve` | `postId`, `reason` | `void` | Status → `draft`; notifies the author. Audit. |
+| `rejectPostAction` | `posts.approve` | `postId`, `reason` | `void` | RPC `reject_post`: status → `draft`, the reason is stored on the post until it is submitted again (shown on the post page to the author and to approvers); notifies the author. Audit. |
 | `schedulePostAction` | `posts.schedule` | `postId`, `localDateTime`, `timezone` | `{ scheduledAt }` | Converts to UTC on the server; rejects past times and invalid local times; validation must pass; plan limit; RPC `schedule_post`. Audit. |
 | `reschedulePostAction` | `posts.schedule` | `postId`, `localDateTime`, `timezone` | `{ scheduledAt }` | Only jobs still `pending`. Audit. |
 | `cancelScheduleAction` | `posts.schedule` | `postId` | `void` | Back to `draft`. `CONFLICT` if already processing. Audit. |
@@ -313,6 +313,9 @@ Callable with the user session (`supabase.rpc`). They check the caller's role in
 | `cancel_scheduled_post` | `p_post_id uuid` | void |
 | `dashboard_summary` | `p_workspace_id uuid` | jsonb (counts for stat cards) |
 | `analytics_timeseries` | `p_workspace_id uuid, p_from date, p_to date, p_account_ids uuid[]` | rows per day |
+| `analytics_top_posts` | `p_workspace_id uuid, p_from date, p_to date, p_account_ids uuid[] default null, p_limit int default 10` | jsonb `{ published_count, unmeasured_count, posts[] }`, null for a non-member |
+| `update_post_with_variants` | `p_post_id uuid, p_payload jsonb, p_expected_updated_at timestamptz default null` | timestamptz (the new `updated_at`) |
+| `reject_post` | `p_post_id uuid, p_reason text` | void |
 
 Service-role only (workers):
 
@@ -322,7 +325,11 @@ Service-role only (workers):
 | `complete_publish_job(p_job_id, p_external_post_id, p_external_post_url)` | Close job, update variant and post |
 | `fail_publish_job(p_job_id, p_category, p_message, p_retry_at)` | Schedule retry or mark failed |
 | `claim_automation_runs(p_batch_size, p_worker_id)` | Atomic run claim |
-| `increment_usage(p_workspace_id, p_metric, p_amount)` | Usage counter |
+| `increment_usage(p_workspace_id, p_metric, p_amount)` | Usage counter (negative amount = refund / release) |
+| `consume_ai_credits(p_workspace_id, p_amount, p_limit default null)` | Atomic check-and-consume of AI credits; returns `{ allowed, used, limit, remaining }` |
+| `ensure_conversation(p_workspace_id, p_social_account_id, p_external_conversation_id, p_participant_external_id, p_participant_name, p_participant_avatar_url)` | Atomic insert-or-get of an inbox conversation |
+| `ingest_message(p_workspace_id, p_conversation_id, p_external_message_id, p_direction, p_message_type, p_platform_created_at, p_preview, p_body, p_attachments, p_reply_window_expires_at, p_sender_type, p_sent_by)` | Idempotent message insert with the conversation summary |
+| `promote_prediction_model(p_model_id)` | Swap the active prediction model of an account in one transaction |
 | `check_rate_limit(p_key, p_max, p_window_seconds)` | Rate limit decision |
 
 ## 6. Realtime channels

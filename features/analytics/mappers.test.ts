@@ -15,6 +15,9 @@ import {
   timeseriesRowSchema,
   toPlatformComparison,
   toTimeseriesPoint,
+  postLabel,
+  topPostsResultSchema,
+  toTopPosts,
 } from "./mappers";
 import type { TimeseriesPointDto } from "./types";
 
@@ -162,5 +165,119 @@ describe("buildExportRows", () => {
     ]);
     expect(rows[0]).toEqual(["2026-11-01", 1, null, 100, null, 10, 2, null, null, null, 500, 0.12]);
     expect(rows).toHaveLength(2);
+  });
+});
+
+describe("top posts", () => {
+  const row = (overrides: Record<string, unknown> = {}) => ({
+    variant_id: "v-1",
+    post_id: "p-1",
+    social_account_id: "a-1",
+    platform: "facebook",
+    account_name: "Acme Page",
+    title: "Launch day",
+    text: "We are live",
+    published_at: "2026-11-10T12:00:00+00:00",
+    external_post_url: "https://example.test/p/1",
+    snapshot_date: "2026-11-15",
+    impressions: 400,
+    views: null,
+    reach: null,
+    likes: 10,
+    comments_count: 5,
+    shares: null,
+    saves: null,
+    clicks: null,
+    followers: null,
+    engagement_rate: 0.0375,
+    interactions: 15,
+    ...overrides,
+  });
+  const result = (posts: unknown[], counts = { published_count: 4, unmeasured_count: 1 }) => ({ ...counts, posts });
+
+  it("accepts the database result and refuses anything else", () => {
+    expect(topPostsResultSchema.safeParse(result([row()])).success).toBe(true);
+    expect(topPostsResultSchema.safeParse(result([])).success).toBe(true);
+    // Not a member: the function returns null.
+    expect(topPostsResultSchema.safeParse(null).success).toBe(false);
+    expect(topPostsResultSchema.safeParse({ posts: [] }).success).toBe(false);
+    expect(topPostsResultSchema.safeParse(result([row({ snapshot_date: "15 Nov" })])).success).toBe(false);
+    expect(topPostsResultSchema.safeParse(result([row({ variant_id: null })])).success).toBe(false);
+    expect(topPostsResultSchema.safeParse(result([], { published_count: -1, unmeasured_count: 0 })).success).toBe(false);
+  });
+
+  it("maps a row and keeps unreported metrics as null", () => {
+    const top = toTopPosts(topPostsResultSchema.parse(result([row()])));
+
+    expect(top).toEqual({
+      unmeasuredCount: 1,
+      posts: [
+        {
+          variantId: "v-1",
+          postId: "p-1",
+          socialAccountId: "a-1",
+          platform: "facebook",
+          accountName: "Acme Page",
+          label: "Launch day",
+          publishedAt: "2026-11-10T12:00:00+00:00",
+          externalPostUrl: "https://example.test/p/1",
+          snapshotDate: "2026-11-15",
+          metrics: {
+            impressions: 400,
+            views: null,
+            reach: null,
+            likes: 10,
+            comments_count: 5,
+            shares: null,
+            saves: null,
+            clicks: null,
+            followers: null,
+          },
+          interactions: 15,
+          engagementRate: 0.0375,
+        },
+      ],
+    });
+    expect(top).not.toHaveProperty("truncated");
+  });
+
+  it("keeps the order of the database and never invents a number", () => {
+    const top = toTopPosts(
+      topPostsResultSchema.parse(
+        result([
+          row({ variant_id: "best", interactions: 50 }),
+          row({ variant_id: "second", interactions: "15", likes: "10" }),
+          // Nothing reported: ranked last by the database, shown as "—".
+          row({ variant_id: "unknown", interactions: null, likes: null, comments_count: null, engagement_rate: null }),
+        ]),
+      ),
+    );
+
+    expect(top.posts.map((post) => [post.variantId, post.interactions])).toEqual([
+      ["best", 50],
+      // bigint columns can arrive as text.
+      ["second", 15],
+      ["unknown", null],
+    ]);
+    expect(top.posts[1]?.metrics.likes).toBe(10);
+    expect(top.posts[2]?.metrics.likes).toBeNull();
+    expect(top.posts[2]?.engagementRate).toBeNull();
+  });
+
+  it("leaves out a row of a platform this build does not know, and survives a missing account name", () => {
+    const top = toTopPosts(
+      topPostsResultSchema.parse(result([row({ platform: "myspace" }), row({ variant_id: "v-2", account_name: null })])),
+    );
+    expect(top.posts.map((post) => post.variantId)).toEqual(["v-2"]);
+    expect(top.posts[0]?.accountName).toBe("");
+  });
+
+  it("labels a post by its title, else by the start of its text", () => {
+    expect(postLabel("  Launch day ", "text")).toBe("Launch day");
+    expect(postLabel(null, "First line\n\n  second   line")).toBe("First line second line");
+    expect(postLabel("   ", null)).toBe("Untitled post");
+    const long = postLabel(null, "x".repeat(200));
+    expect(long).toHaveLength(80);
+    expect(long.endsWith("…")).toBe(true);
   });
 });

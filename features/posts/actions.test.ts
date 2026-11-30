@@ -53,11 +53,11 @@ const POST = "dddddddd-0000-4000-8000-000000000101";
 const NEW_POST = "dddddddd-0000-4000-8000-000000000999";
 const FB = "aaaaaaaa-0000-4000-8000-0000000000a1";
 const LI = "aaaaaaaa-0000-4000-8000-0000000000a2";
-const IG = "aaaaaaaa-0000-4000-8000-0000000000a3";
 const ASSET = "cccccccc-0000-4000-8000-000000000009";
 const VARIANT_FB = "eeeeeeee-0000-4000-8000-000000000201";
 const VARIANT_LI = "eeeeeeee-0000-4000-8000-000000000202";
 const UPDATED_AT = "2026-11-30T10:00:00.000000+00:00";
+const SAVED_AT = "2026-11-30T10:05:00.000000+00:00";
 
 const state: AuthState = { signedIn: true, ctx: null };
 
@@ -104,6 +104,9 @@ function fullPostRow(overrides: Record<string, unknown> = {}): FakeResult {
       campaign_label: null,
       approved_by: null,
       approved_at: null,
+      rejection_reason: null,
+      rejected_by: null,
+      rejected_at: null,
       published_at: null,
       created_at: UPDATED_AT,
       updated_at: UPDATED_AT,
@@ -375,115 +378,145 @@ describe("updatePostAction", () => {
     expect(supabase.queriesFor("posts")).toHaveLength(1);
   });
 
-  it("saves the post, syncs the variants and rewrites changed media", async () => {
-    const supabase = fakeSupabase({
-      posts: [postRow(), { data: { id: POST, status: "draft", updated_at: "2026-11-30T10:05:00.000000+00:00" } }],
-      social_accounts: accounts(account(FB, "facebook"), account(LI, "linkedin")),
-      post_variants: [
-        // Existing: Facebook (text changes) and Instagram (removed). LinkedIn is new.
-        { data: [variantRow(VARIANT_FB, FB, "facebook"), variantRow("eeeeeeee-0000-4000-8000-000000000203", IG, "instagram")] },
-        {},
-        { data: { id: VARIANT_LI } },
-        {},
-      ],
-      post_media: [{ data: [] }, {}, {}],
-    });
+  it("saves the post, its variants and its media in one database call", async () => {
+    const supabase = fakeSupabase(
+      { posts: postRow(), social_accounts: accounts(account(FB, "facebook"), account(LI, "linkedin")) },
+      { update_post_with_variants: { data: SAVED_AT } },
+    );
     actAs("editor", supabase);
 
-    expect(await updatePostAction(input)).toEqual({
-      ok: true,
-      data: { postId: POST, status: "draft", updatedAt: "2026-11-30T10:05:00.000000+00:00" },
+    expect(
+      await updatePostAction({
+        ...input,
+        variants: [
+          { accountId: FB, content: "For Facebook", platformOptions: { format: "reel", injected: "x" } },
+          { accountId: LI, content: null },
+        ],
+      }),
+    ).toEqual({ ok: true, data: { postId: POST, status: "draft", updatedAt: SAVED_AT } });
+
+    expect(supabase.rpc).toHaveBeenCalledTimes(1);
+    expect(supabase.rpc).toHaveBeenCalledWith("update_post_with_variants", {
+      // The id of the row that was read with the caller's workspace.
+      p_post_id: POST,
+      // The version check is done by the database, on the row it has locked.
+      p_expected_updated_at: UPDATED_AT,
+      p_payload: {
+        title: "Launch",
+        content: "New text",
+        link_url: null,
+        campaign_label: null,
+        source: "manual",
+        ai_generation_id: null,
+        variants: [
+          // Only keys of the platform's option schema are stored.
+          { social_account_id: FB, content: "For Facebook", platform_options: { format: "reel" } },
+          { social_account_id: LI, content: null, platform_options: {} },
+        ],
+        media: [{ media_asset_id: ASSET, position: 0, alt_text: "A cat", variant_social_account_id: null }],
+      },
     });
 
-    const update = supabase.queriesFor("posts")[1];
-    expect(update?.argsOf("update")?.[0]).toEqual({ title: "Launch", content: "New text", link_url: null, campaign_label: null });
-    expect(update?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
-    // The version check is done by the database, in the same statement.
-    expect(update?.has("eq", "updated_at", UPDATED_AT)).toBe(true);
-
-    const [, changed, inserted, removed] = supabase.queriesFor("post_variants");
-    expect(changed?.argsOf("update")?.[0]).toEqual({ content: "For Facebook", platform_options: {} });
-    expect(changed?.has("eq", "id", VARIANT_FB)).toBe(true);
-    const insertedRow = inserted?.argsOf("insert")?.[0];
-    expect(insertedRow).toEqual({
-      workspace_id: TEST_IDS.workspace,
-      post_id: POST,
-      social_account_id: LI,
-      content: null,
-      platform_options: {},
-    });
-    // `platform` and the result columns are not writable with a user session.
-    expect(insertedRow).not.toHaveProperty("platform");
-    expect(insertedRow).not.toHaveProperty("status");
-    expect(removed?.argsOf("delete")).toEqual([]);
-    expect(removed?.has("in", "id", ["eeeeeeee-0000-4000-8000-000000000203"])).toBe(true);
-    expect(removed?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
-
-    const [, cleared, added] = supabase.queriesFor("post_media");
-    expect(cleared?.argsOf("delete")).toEqual([]);
-    expect(cleared?.has("eq", "post_id", POST)).toBe(true);
-    expect(added?.argsOf("insert")?.[0]).toEqual([
-      { workspace_id: TEST_IDS.workspace, post_id: POST, media_asset_id: ASSET, post_variant_id: null, position: 0, alt_text: "A cat" },
-    ]);
+    // Nothing is written table by table any more: one read of the post, one of the accounts.
+    expect(supabase.queriesFor("posts")).toHaveLength(1);
+    expect(supabase.from).not.toHaveBeenCalledWith("post_variants");
+    expect(supabase.from).not.toHaveBeenCalledWith("post_media");
+    expect(supabase.queriesFor("social_accounts")[0]?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
 
     expect(mocks.logActivity).toHaveBeenCalledWith(expect.anything(), "post.edited", { type: "post", id: POST }, expect.anything());
     expect(mocks.revalidatePath).toHaveBeenCalled();
   });
 
-  it("leaves unchanged variants and media alone", async () => {
-    const supabase = fakeSupabase({
-      posts: [postRow(), { data: { id: POST, status: "draft", updated_at: UPDATED_AT } }],
-      social_accounts: accounts(account(FB, "facebook")),
-      post_variants: { data: [variantRow(VARIANT_FB, FB, "facebook", { content: "Same" })] },
-      post_media: { data: [{ media_asset_id: ASSET, post_variant_id: null, position: 0, alt_text: "A cat" }] },
-    });
+  it("sends no version token when the editor did not pass one", async () => {
+    const supabase = fakeSupabase(
+      { posts: postRow(), social_accounts: accounts() },
+      { update_post_with_variants: { data: SAVED_AT } },
+    );
     actAs("editor", supabase);
 
-    expect(
-      await updatePostAction({ ...input, variants: [{ accountId: FB, content: "Same" }] }),
-    ).toMatchObject({ ok: true });
-    expect(supabase.queriesFor("post_variants")).toHaveLength(1);
-    expect(supabase.queriesFor("post_media")).toHaveLength(1);
+    expect(await updatePostAction({ ...byId, content: "No token" })).toMatchObject({ ok: true });
+    expect(supabase.rpc.mock.calls[0]?.[1]).not.toHaveProperty("p_expected_updated_at");
   });
 
   it("answers CONFLICT when the row changed between the read and the write", async () => {
-    const supabase = fakeSupabase({
-      posts: [postRow(), { data: null }],
-      social_accounts: accounts(account(FB, "facebook"), account(LI, "linkedin")),
-    });
+    const supabase = fakeSupabase(
+      { posts: postRow(), social_accounts: accounts(account(FB, "facebook"), account(LI, "linkedin")) },
+      { update_post_with_variants: { error: { message: "CONFLICT", details: "stale_version", code: "SF409" } } },
+    );
     actAs("editor", supabase);
-    expect(await updatePostAction(input)).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
-    expect(supabase.from).not.toHaveBeenCalledWith("post_variants");
+    const result = await updatePostAction(input);
+    expect(result).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+    if (!result.ok) expect(result.error.message).toContain("changed somewhere else");
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+    expect(mocks.revalidatePath).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["FORBIDDEN", "not_post_author", "FORBIDDEN", "only the posts you wrote"],
+    ["FORBIDDEN", "post_locked_for_role", "FORBIDDEN", "approved"],
+    ["CONFLICT", "post_not_editable", "CONFLICT", "can no longer be edited"],
+    ["CONFLICT", "scheduled_accounts_locked", "CONFLICT", "Cancel the schedule first"],
+    ["VALIDATION", "variant_account_unknown", "VALIDATION", "not connected to this workspace"],
+    ["VALIDATION", "media_asset_unknown", "VALIDATION", "attached files does not exist"],
+    ["NOT_FOUND", "post_not_found", "NOT_FOUND", "does not exist"],
+  ])("turns the database refusal %s / %s into %s with a message", async (message, details, code, text) => {
+    const supabase = fakeSupabase(
+      { posts: postRow(), social_accounts: accounts(account(FB, "facebook"), account(LI, "linkedin")) },
+      { update_post_with_variants: { error: { message, details } } },
+    );
+    actAs("editor", supabase);
+    const result = await updatePostAction(input);
+    expect(result).toMatchObject({ ok: false, error: { code } });
+    if (!result.ok) expect(result.error.message).toContain(text);
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it("answers INTERNAL, without the database text, for an unexpected failure", async () => {
+    const supabase = fakeSupabase(
+      { posts: postRow(), social_accounts: accounts(account(FB, "facebook"), account(LI, "linkedin")) },
+      { update_post_with_variants: [{ error: { message: "connection reset by peer", code: "08006" } }, { data: null }] },
+    );
+    actAs("editor", supabase);
+
+    const failed = await updatePostAction(input);
+    expect(failed).toMatchObject({ ok: false, error: { code: "INTERNAL" } });
+    if (!failed.ok) expect(failed.error.message).not.toContain("connection reset");
+    // A call that returns no version is not reported as saved either.
+    expect(await updatePostAction(input)).toMatchObject({ ok: false, error: { code: "INTERNAL" } });
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it("refuses an account that is not in the workspace without calling the database function", async () => {
+    const supabase = fakeSupabase({ posts: postRow(), social_accounts: accounts(account(FB, "facebook")) });
+    actAs("editor", supabase);
+    expect(await updatePostAction(input)).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
+    expect(supabase.rpc).not.toHaveBeenCalled();
   });
 
   it("writes one audit entry per typing session of an autosave, and does not revalidate", async () => {
     vi.useFakeTimers();
     try {
-      const tables = () => ({
-        posts: [postRow(), { data: { id: POST, status: "draft", updated_at: UPDATED_AT } }],
-        social_accounts: accounts(),
-        post_variants: { data: [] },
-        post_media: { data: [] },
-      });
+      const tables = () => ({ posts: postRow(), social_accounts: accounts() });
+      const saved = { update_post_with_variants: { data: SAVED_AT } };
       const autosave = { ...byId, content: "typing", autosave: true };
 
       // Two minutes after the last change: part of the same session.
       vi.setSystemTime(new Date("2026-11-30T10:02:00Z"));
-      actAs("contributor", fakeSupabase(tables()));
+      actAs("contributor", fakeSupabase(tables(), saved));
       expect(await updatePostAction(autosave)).toMatchObject({ ok: true });
       expect(mocks.logActivity).not.toHaveBeenCalled();
       expect(mocks.revalidatePath).not.toHaveBeenCalled();
 
       // The same call an hour later starts a new session and is logged.
       vi.setSystemTime(new Date("2026-11-30T11:00:00Z"));
-      actAs("contributor", fakeSupabase(tables()));
+      actAs("contributor", fakeSupabase(tables(), saved));
       expect(await updatePostAction(autosave)).toMatchObject({ ok: true });
       expect(mocks.logActivity).toHaveBeenCalledTimes(1);
 
       // A save the user asked for is always logged.
       mocks.logActivity.mockClear();
       vi.setSystemTime(new Date("2026-11-30T10:02:00Z"));
-      actAs("contributor", fakeSupabase(tables()));
+      actAs("contributor", fakeSupabase(tables(), saved));
       expect(await updatePostAction({ ...autosave, autosave: false })).toMatchObject({ ok: true });
       expect(mocks.logActivity).toHaveBeenCalledTimes(1);
     } finally {
@@ -502,6 +535,26 @@ describe("updatePostAction", () => {
     expect(result).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
     if (!result.ok) expect(result.error.message).toContain("Cancel the schedule first");
     expect(supabase.queriesFor("posts")).toHaveLength(1);
+    expect(supabase.rpc).not.toHaveBeenCalled();
+  });
+
+  it("saves a scheduled post that keeps its accounts and stays valid", async () => {
+    const supabase = fakeSupabase(
+      {
+        posts: postRow({ status: "scheduled" }),
+        social_accounts: accounts(account(FB, "facebook")),
+        post_variants: { data: [{ social_account_id: FB }] },
+        media_assets: { data: [] },
+      },
+      { update_post_with_variants: { data: SAVED_AT } },
+    );
+    actAs("editor", supabase);
+
+    expect(await updatePostAction({ ...input, variants: [{ accountId: FB }], media: [] })).toEqual({
+      ok: true,
+      data: { postId: POST, status: "scheduled", updatedAt: SAVED_AT },
+    });
+    expect(supabase.rpc).toHaveBeenCalledTimes(1);
   });
 
   it("re-validates a scheduled post and refuses a change that breaks a platform rule", async () => {
@@ -518,6 +571,7 @@ describe("updatePostAction", () => {
     if (!result.ok) expect(result.error.message).toContain("Facebook");
     // Nothing was written.
     expect(supabase.queriesFor("posts")).toHaveLength(1);
+    expect(supabase.rpc).not.toHaveBeenCalled();
   });
 });
 
@@ -760,16 +814,19 @@ describe("rejectPostAction", () => {
     expect(supabase.queriesFor("posts")).toHaveLength(1);
   });
 
-  it("returns the post to draft, gives the author the reason and writes an audit entry", async () => {
-    const supabase = fakeSupabase({
-      posts: [postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }), { data: { id: POST } }],
-    });
+  it("returns the post to draft with the reason stored, tells the author and writes an audit entry", async () => {
+    const supabase = fakeSupabase(
+      { posts: postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }) },
+      { reject_post: {} },
+    );
     actAs("editor", supabase);
 
-    expect(await rejectPostAction(input)).toEqual({ ok: true, data: undefined });
-    const update = supabase.queriesFor("posts")[1];
-    expect(update?.argsOf("update")?.[0]).toEqual({ status: "draft" });
-    expect(update?.has("eq", "status", "pending_approval")).toBe(true);
+    expect(await rejectPostAction({ ...input, reason: "  Shorten the first paragraph.  " })).toEqual({ ok: true, data: undefined });
+    // The status change and the stored reason are one database function; no table write.
+    expect(supabase.rpc).toHaveBeenCalledTimes(1);
+    expect(supabase.rpc).toHaveBeenCalledWith("reject_post", { p_post_id: POST, p_reason: "Shorten the first paragraph." });
+    expect(supabase.queriesFor("posts")).toHaveLength(1);
+    expect(supabase.queriesFor("posts")[0]?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
     expect(mocks.notify).toHaveBeenCalledWith(
       [TEST_IDS.otherUser],
       expect.objectContaining({
@@ -788,10 +845,35 @@ describe("rejectPostAction", () => {
   });
 
   it("does not notify when the approver rejects their own post", async () => {
-    const supabase = fakeSupabase({ posts: [postRow({ status: "pending_approval" }), { data: { id: POST } }] });
+    const supabase = fakeSupabase({ posts: postRow({ status: "pending_approval" }) }, { reject_post: {} });
     actAs("editor", supabase);
     expect(await rejectPostAction(input)).toMatchObject({ ok: true });
     expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
+  it("answers NOT_FOUND for a post of another workspace without calling the database function", async () => {
+    const supabase = fakeSupabase({ posts: { data: null } });
+    actAs("owner", supabase);
+    expect(await rejectPostAction(input)).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+    expect(supabase.rpc).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["CONFLICT", "post_not_pending_approval", "CONFLICT"],
+    ["FORBIDDEN", "role_not_allowed", "FORBIDDEN"],
+    ["NOT_FOUND", "post_not_found", "NOT_FOUND"],
+    ["VALIDATION", "reason_required", "VALIDATION"],
+  ])("turns the database refusal %s / %s into %s, without notifying or logging", async (message, details, code) => {
+    const supabase = fakeSupabase(
+      { posts: postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }) },
+      { reject_post: { error: { message, details } } },
+    );
+    actAs("admin", supabase);
+
+    expect(await rejectPostAction(input)).toMatchObject({ ok: false, error: { code } });
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+    expect(mocks.revalidatePath).not.toHaveBeenCalled();
   });
 });
 

@@ -19,6 +19,8 @@ import { youtubeAdapter } from "@/lib/social/youtube";
 
 import { FakeEngagementDb } from "./testing/fake-db";
 import {
+  WEBHOOK_RETRY,
+  nextWebhookAttemptAt,
   parseStoredEvent,
   processWebhookEvent,
   runSyncEngagement,
@@ -54,6 +56,8 @@ function seedAccount(overrides: Record<string, unknown> = {}) {
     status: "active",
     capabilities: {},
     last_synced_at: null,
+    engagement_synced_at: null,
+    engagement_sync_attempted_at: null,
     ...overrides,
   });
 }
@@ -275,22 +279,23 @@ describe("processWebhookEvent", () => {
     expect(db.rows("messages")[1]).toMatchObject({ direction: "outbound", sender_type: "member", status: "sent" });
   });
 
-  it("finishes the conversation summary on the retry when the first attempt stored the message and then failed", async () => {
+  it("stores the message and its summary together: a failed attempt leaves neither, the retry counts once", async () => {
     seedAccount();
     const [event] = await store("facebook", fixtureBody("facebook", "webhook-message"));
-    // The message is inserted, then the summary update is refused.
-    db.failNext.set("conversations:update", "connection lost");
+    // The database function fails as a whole: no message without its summary.
+    db.failNext.set("rpc:ingest_message", "connection lost");
 
     const first = await processWebhookEvent(event as WebhookEventRow, deps());
     expect(first.status).toBe("failed");
-    expect(db.rows("messages")).toHaveLength(1);
+    expect(db.rows("messages")).toHaveLength(0);
     expect(db.rows("conversations")[0]).toMatchObject({ unread_count: 0, last_message_at: null });
+    expect(db.rows("webhook_events")[0]).toMatchObject({ status: "failed", error_message: "messages.ingest (XX000)" });
 
     const retry = await processWebhookEvent(event as WebhookEventRow, deps());
     const again = await processWebhookEvent(event as WebhookEventRow, deps());
 
-    expect(retry.status).toBe("processed");
-    expect(again.status).toBe("processed");
+    expect(retry).toEqual({ status: "processed", comments: 0, messages: 1 });
+    expect(again).toEqual({ status: "processed", comments: 0, messages: 0 });
     expect(db.rows("messages")).toHaveLength(1);
     // Counted once, however often it is processed after that.
     expect(db.rows("conversations")[0]).toMatchObject({
@@ -298,6 +303,101 @@ describe("processWebhookEvent", () => {
       last_message_preview: "Hello!",
       last_inbound_at: "2026-11-29T12:00:00.000Z",
     });
+  });
+
+  it("uses one database call per conversation and per message, scoped to the account's workspace", async () => {
+    const account = seedAccount();
+    const [event] = await store("facebook", fixtureBody("facebook", "webhook-message"));
+    const rpc = vi.spyOn(db, "rpc");
+
+    await processWebhookEvent(event as WebhookEventRow, deps());
+
+    expect(rpc.mock.calls.map(([name]) => name)).toEqual(["ensure_conversation", "ingest_message"]);
+    expect(rpc.mock.calls[0]?.[1]).toEqual({
+      p_workspace_id: WORKSPACE,
+      p_social_account_id: account.id,
+      // A webhook knows the person, not the thread.
+      p_external_conversation_id: undefined,
+      p_participant_external_id: "600000000000001",
+      p_participant_name: undefined,
+      p_participant_avatar_url: undefined,
+    });
+    expect(rpc.mock.calls[1]?.[1]).toMatchObject({
+      p_workspace_id: WORKSPACE,
+      p_conversation_id: db.rows("conversations")[0]?.id,
+      p_direction: "inbound",
+      p_message_type: "text",
+      p_platform_created_at: "2026-11-29T12:00:00.000Z",
+      p_preview: "Hello!",
+      p_body: "Hello!",
+      p_attachments: [],
+      // 24 hours after the person's message (Messenger policy).
+      p_reply_window_expires_at: "2026-11-30T12:00:00.000Z",
+      p_sender_type: undefined,
+      p_sent_by: undefined,
+    });
+  });
+
+  it("keeps one conversation per person when the webhook and the sync job both see it", async () => {
+    const account = seedAccount();
+    const rows = await store("facebook", fixtureBody("facebook", "webhook-message"));
+    await processWebhookEvent(rows[0] as WebhookEventRow, deps());
+    expect(db.rows("conversations")[0]?.external_conversation_id).toBe("participant:600000000000001");
+
+    const conversation: NormalisedConversation = {
+      externalConversationId: "t_real_thread",
+      participantExternalId: "600000000000001",
+      participantName: "Test Person One",
+      participantAvatarUrl: null,
+      lastMessageAt: new Date("2026-11-29T12:00:00.000Z"),
+      messages: [],
+    };
+    await runSyncEngagement(cron(), {
+      ...deps(),
+      getAdapter: () => fakeAdapter({ platform: "facebook", fetchConversations: async () => ({ items: [conversation], nextCursor: null }) }),
+      getContext: async (ref) => fakeAdapterContext(ref),
+    });
+    // A later webhook still has no thread id.
+    await processWebhookEvent(rows[1] as WebhookEventRow, deps());
+
+    expect(db.rows("conversations")).toHaveLength(1);
+    expect(db.rows("conversations")[0]).toMatchObject({
+      social_account_id: account.id,
+      // The synthetic id was replaced by the platform's.
+      external_conversation_id: "t_real_thread",
+      participant_external_id: "600000000000001",
+      participant_name: "Test Person One",
+    });
+    expect(db.rows("messages")).toHaveLength(2);
+  });
+
+  it("does not let an older message move the preview backwards or count as unread", async () => {
+    const account = seedAccount();
+    const conversationRow = db.seed("conversations", {
+      workspace_id: WORKSPACE,
+      social_account_id: account.id,
+      platform: "facebook",
+      external_conversation_id: "participant:600000000000001",
+      participant_external_id: "600000000000001",
+      unread_count: 2,
+      last_message_at: "2026-11-29T12:05:00.000Z",
+      last_message_preview: "The newest one",
+      last_inbound_at: "2026-11-29T12:05:00.000Z",
+      reply_window_expires_at: "2026-11-30T12:05:00.000Z",
+    });
+    // The fixture's message is from 12:00, five minutes older than what is stored.
+    const [event] = await store("facebook", fixtureBody("facebook", "webhook-message"));
+
+    expect(await processWebhookEvent(event as WebhookEventRow, deps())).toMatchObject({ status: "processed", messages: 1 });
+
+    expect(db.find("conversations", conversationRow.id as string)).toMatchObject({
+      unread_count: 2,
+      last_message_at: "2026-11-29T12:05:00.000Z",
+      last_message_preview: "The newest one",
+      last_inbound_at: "2026-11-29T12:05:00.000Z",
+      reply_window_expires_at: "2026-11-30T12:05:00.000Z",
+    });
+    expect(db.rows("messages")).toHaveLength(1);
   });
 
   it("opens a closed conversation again when the person writes", async () => {
@@ -330,8 +430,50 @@ describe("processWebhookEvent", () => {
     const outcome = await processWebhookEvent(event as WebhookEventRow, deps());
 
     expect(outcome.status).toBe("failed");
-    expect(db.rows("webhook_events")[0]).toMatchObject({ status: "failed", error_message: "comments.insert (XX000)" });
+    expect(db.rows("webhook_events")[0]).toMatchObject({
+      status: "failed",
+      error_message: "comments.insert (XX000)",
+      // First failure: tried again five minutes later.
+      attempts: 1,
+      next_attempt_at: "2026-11-29T12:15:00.000Z",
+    });
     expect(db.rows("webhook_events")[0]?.processed_at).toBeNull();
+  });
+
+  it("backs off further with every failure and stops scheduling after the last attempt", async () => {
+    seedAccount();
+    await store("facebook", fixtureBody("facebook", "webhook-feed-comment"));
+    const waits: Array<string | null> = [];
+
+    for (let failure = 1; failure <= WEBHOOK_RETRY.maxAttempts; failure += 1) {
+      db.failNext.set("comments:upsert", "connection lost");
+      // The job passes the stored row, which carries the attempts so far.
+      const row = { ...db.rows("webhook_events")[0] } as WebhookEventRow;
+      await processWebhookEvent(row, deps());
+      expect(db.rows("webhook_events")[0]?.attempts).toBe(failure);
+      waits.push(db.rows("webhook_events")[0]?.next_attempt_at as string | null);
+    }
+
+    expect(waits).toEqual([
+      "2026-11-29T12:15:00.000Z", // + 5 minutes
+      "2026-11-29T12:40:00.000Z", // + 30 minutes
+      "2026-11-29T14:10:00.000Z", // + 2 hours
+      "2026-11-29T18:10:00.000Z", // + 6 hours
+      null, // given up
+    ]);
+    expect(db.rows("webhook_events")[0]?.status).toBe("failed");
+  });
+
+  it("clears the retry time when a retried event succeeds, and keeps the attempt count as history", async () => {
+    seedAccount();
+    await store("facebook", fixtureBody("facebook", "webhook-feed-comment"));
+    db.failNext.set("comments:upsert", "connection lost");
+    await processWebhookEvent({ ...db.rows("webhook_events")[0] } as WebhookEventRow, deps());
+
+    const outcome = await processWebhookEvent({ ...db.rows("webhook_events")[0] } as WebhookEventRow, deps());
+
+    expect(outcome.status).toBe("processed");
+    expect(db.rows("webhook_events")[0]).toMatchObject({ status: "processed", attempts: 1, next_attempt_at: null, error_message: null });
   });
 
   it("ignores a YouTube upload notification: it carries nothing for comments", async () => {
@@ -415,7 +557,11 @@ describe("runSyncEngagement", () => {
     // The reply was stored after its parent and points at it.
     const parent = db.find("comments", "c1");
     expect(db.find("comments", "c1.r1")?.parent_comment_id).toBe(parent?.id);
-    expect(db.find("social_accounts", account.id as string)?.last_synced_at).toBe(NOW.toISOString());
+    expect(db.find("social_accounts", account.id as string)).toMatchObject({
+      last_synced_at: NOW.toISOString(),
+      engagement_synced_at: NOW.toISOString(),
+      engagement_sync_attempted_at: NOW.toISOString(),
+    });
   });
 
   it("polls per post on the webhook platforms, for posts published from the app", async () => {
@@ -504,8 +650,63 @@ describe("runSyncEngagement", () => {
     expect(stats).toMatchObject({ accounts: 2, accountsFailed: 1, comments: 1 });
     expect(db.rows("comments")).toHaveLength(1);
     // Only the account that really synced is stamped: "last synced" is shown to people.
-    expect(db.find("social_accounts", broken.id as string)?.last_synced_at).toBeNull();
+    expect(db.find("social_accounts", broken.id as string)).toMatchObject({
+      last_synced_at: null,
+      engagement_synced_at: null,
+      // The failed attempt is recorded, so the account does not stay first in every run.
+      engagement_sync_attempted_at: NOW.toISOString(),
+    });
     expect(db.rows("social_accounts").filter((row) => row.last_synced_at === NOW.toISOString())).toHaveLength(1);
+    expect(db.rows("social_accounts").filter((row) => row.engagement_synced_at === NOW.toISOString())).toHaveLength(1);
+  });
+
+  it("visits accounts by their last attempt, oldest first, so a failing account does not block the others", async () => {
+    // The broken account was tried a minute ago and has never synced; the healthy ones were tried earlier.
+    const broken = seedAccount({
+      platform: "youtube",
+      external_account_id: "UCbroken00000000000000001",
+      last_synced_at: null,
+      engagement_sync_attempted_at: "2026-11-29T12:09:00.000Z",
+    });
+    const older = seedAccount({
+      platform: "youtube",
+      external_account_id: "UCfake0000000000000000001",
+      workspace_id: OTHER_WORKSPACE,
+      last_synced_at: "2026-11-29T12:00:00.000Z",
+      engagement_sync_attempted_at: "2026-11-29T12:00:00.000Z",
+    });
+    const never = seedAccount({ platform: "youtube", external_account_id: "UCfake0000000000000000002" });
+    const visited: string[] = [];
+    const fetchComments = vi.fn<NonNullable<SocialAdapter["fetchComments"]>>(async (ctx) => {
+      visited.push(ctx.socialAccountId);
+      if (ctx.socialAccountId === broken.id) throw new SocialApiError({ category: "quota", platform: "youtube", message: "quota" });
+      return { items: [], nextCursor: null };
+    });
+
+    await runSyncEngagement(cron(), {
+      ...deps(),
+      getAdapter: () => fakeAdapter({ fetchComments }),
+      getContext: async (ref) => fakeAdapterContext(ref),
+    });
+
+    // Never attempted first, then the oldest attempt; the failing account is last, not first.
+    expect(visited).toEqual([never.id, older.id, broken.id]);
+  });
+
+  it("records an attempt for an account that has nothing to poll, without calling it synced", async () => {
+    const account = seedAccount({ platform: "linkedin", external_account_id: "urn:li:organization:1", capabilities: { comments: false } });
+
+    await runSyncEngagement(cron(), {
+      ...deps(),
+      getAdapter: () => fakeAdapter({ fetchComments: vi.fn() }),
+      getContext: async (ref) => fakeAdapterContext(ref),
+    });
+
+    expect(db.find("social_accounts", account.id as string)).toMatchObject({
+      engagement_sync_attempted_at: NOW.toISOString(),
+      engagement_synced_at: null,
+      last_synced_at: null,
+    });
   });
 
   it("skips accounts that cannot be used and accounts without the capability", async () => {
@@ -567,5 +768,55 @@ describe("runSyncEngagement", () => {
 
     expect(stats).toMatchObject({ webhookEventsRetried: 0 });
     expect(db.rows("webhook_events").map((row) => row.status)).toEqual(["received", "failed"]);
+  });
+
+  it("waits for the back-off of a failed event and gives up after the last attempt", async () => {
+    seedAccount();
+    await store("facebook", fixtureBody("facebook", "webhook-feed-comment"));
+    const [waiting, exhausted] = db.rows("webhook_events");
+    // Failed a minute ago: not due before 12:14.
+    Object.assign(waiting as object, { status: "failed", attempts: 1, next_attempt_at: "2026-11-29T12:14:00.000Z", received_at: "2026-11-29T12:08:00.000Z" });
+    Object.assign(exhausted as object, { status: "failed", attempts: WEBHOOK_RETRY.maxAttempts, next_attempt_at: null, received_at: "2026-11-29T03:00:00.000Z" });
+    const options = { getAdapter: () => fakeAdapter({}), getContext: async (ref: { socialAccountId: string; workspaceId: string }) => fakeAdapterContext(ref) };
+
+    const early = await runSyncEngagement(cron(), { ...deps(), ...options });
+    expect(early).toMatchObject({ webhookEventsRetried: 0 });
+    expect(db.rows("webhook_events").map((row) => row.status)).toEqual(["failed", "failed"]);
+
+    // Five minutes later the first one is due; the exhausted one is still left alone.
+    const later = await runSyncEngagement(cron(), { admin: db.asClient(), now: () => new Date("2026-11-29T12:15:00.000Z"), ...options });
+    expect(later).toMatchObject({ webhookEventsRetried: 1, webhookEventsProcessed: 1 });
+    expect(db.rows("webhook_events").map((row) => row.status)).toEqual(["processed", "failed"]);
+  });
+
+  it("counts a failed retry and schedules the next one later", async () => {
+    seedAccount();
+    await store("facebook", fixtureBody("facebook", "webhook-feed-comment"));
+    const [event, other] = db.rows("webhook_events");
+    Object.assign(event as object, { status: "failed", attempts: 2, next_attempt_at: "2026-11-29T12:00:00.000Z", received_at: "2026-11-29T11:00:00.000Z" });
+    Object.assign(other as object, { status: "processed" });
+    db.failNext.set("comments:upsert", "connection lost");
+
+    const stats = await runSyncEngagement(cron(), { ...deps(), getAdapter: () => fakeAdapter({}), getContext: async (ref) => fakeAdapterContext(ref) });
+
+    expect(stats).toMatchObject({ webhookEventsRetried: 1, webhookEventsFailed: 1 });
+    // Third failure: two hours.
+    expect(db.rows("webhook_events")[0]).toMatchObject({ status: "failed", attempts: 3, next_attempt_at: "2026-11-29T14:10:00.000Z" });
+  });
+});
+
+describe("nextWebhookAttemptAt", () => {
+  it("waits 5 minutes, 30 minutes, 2 hours and 6 hours, then stops", () => {
+    const minutes = (attempts: number) => {
+      const next = nextWebhookAttemptAt(attempts, NOW);
+      return next === null ? null : (next.getTime() - NOW.getTime()) / 60_000;
+    };
+    expect([1, 2, 3, 4, 5, 6].map(minutes)).toEqual([5, 30, 120, 360, null, null]);
+  });
+
+  it("gives up well inside the 36 hours in which an event is retried at all", () => {
+    const total = WEBHOOK_RETRY.backoffMs.reduce((sum, delay) => sum + delay, 0);
+    expect(WEBHOOK_RETRY.backoffMs).toHaveLength(WEBHOOK_RETRY.maxAttempts - 1);
+    expect(total).toBeLessThan(36 * 3_600_000);
   });
 });

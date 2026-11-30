@@ -8,7 +8,11 @@ import { logger } from "@/lib/logger";
 import { notify } from "@/lib/notifications/notify";
 import { deriveCapabilities } from "@/lib/social/capabilities";
 import { toSocialApiError } from "@/lib/social/errors";
-import { subscribeFacebookPageWebhooks, unsubscribeFacebookPageWebhooks } from "@/lib/social/facebook";
+import {
+  checkFacebookPageToken,
+  subscribeFacebookPageWebhooks,
+  unsubscribeFacebookPageWebhooks,
+} from "@/lib/social/facebook";
 import { subscribeInstagramWebhooks } from "@/lib/social/instagram";
 import {
   deleteCredentials,
@@ -86,10 +90,20 @@ export type SaveConnectedAccountsResult = { saved: SavedAccount[]; failed: numbe
 
 type WorkerDeps = { admin?: AdminSupabaseClient };
 
-async function subscribeWebhooks(context: AdapterContext): Promise<void> {
+/** Shown on the accounts page (`social_accounts.last_error`) when live updates could not be switched on. */
+export const WEBHOOK_SUBSCRIBE_FAILED_MESSAGE =
+  "Live updates could not be switched on for this account. New comments and messages still arrive with the regular sync, only later. Reconnect the account to try again.";
+
+/**
+ * Per-account webhook subscription, for the platforms whose adapter has a helper for it
+ * (Facebook Pages, Instagram). YouTube and LinkedIn have no per-account call of this kind.
+ * Returns false when the platform refused; never throws.
+ */
+async function subscribeWebhooks(context: AdapterContext): Promise<boolean> {
   try {
     if (context.platform === "facebook") await subscribeFacebookPageWebhooks(context);
     else if (context.platform === "instagram") await subscribeInstagramWebhooks(context);
+    return true;
   } catch (error) {
     // Not fatal: comments and messages are still read by the sync job.
     logger.warn("accounts.webhook_subscribe_failed", {
@@ -97,6 +111,7 @@ async function subscribeWebhooks(context: AdapterContext): Promise<void> {
       platform: context.platform,
       error: toSocialApiError(error, context.platform).toJSON(),
     });
+    return false;
   }
 }
 
@@ -198,7 +213,7 @@ export async function saveConnectedAccounts(
     }
 
     if (capabilities.webhooks) {
-      await subscribeWebhooks({
+      const subscribed = await subscribeWebhooks({
         socialAccountId: row.id,
         workspaceId: input.workspaceId,
         platform: input.platform,
@@ -207,6 +222,19 @@ export async function saveConnectedAccounts(
         grantedScopes: tokens.scopes,
         metadata: account.metadata,
       });
+      if (!subscribed) {
+        // The connection stands. The note is cleared by the next successful (re)connect,
+        // which writes `last_error: null` and fresh metadata above.
+        const { error } = await admin
+          .from("social_accounts")
+          .update({
+            last_error: WEBHOOK_SUBSCRIBE_FAILED_MESSAGE,
+            metadata: toJson({ ...account.metadata, webhookSubscription: "failed" }),
+          })
+          .eq("id", row.id)
+          .eq("workspace_id", input.workspaceId);
+        if (error) logger.error("accounts.save_failed", { step: "webhook_note", platform: input.platform, code: error.code });
+      }
     }
 
     await logActivity(
@@ -290,6 +318,8 @@ export async function disconnectAccount(
   const admin = deps.admin ?? createAdminClient();
   const ref = { socialAccountId: input.accountId, workspaceId: input.workspaceId };
 
+  // Instagram: lib/social/instagram has no unsubscribe helper, so nothing is called for it;
+  // its events stop being stored because the account is `disconnected`.
   if (input.platform === "facebook") {
     // Facebook has no revoke for a Page token; unsubscribing stops the event stream.
     try {
@@ -331,17 +361,42 @@ export async function disconnectAccount(
 const META_PLATFORMS = ["facebook", "instagram"];
 
 /**
- * Deletes what the app holds for a Meta user who removed the app: the stored credentials of
- * every account connected with that login, in every workspace. Accounts are matched by the
- * platform's own id (an Instagram professional account) or by `metadata.metaUserId` when the
- * connect flow recorded the login's id.
+ * Tables that hold data fetched from the platform for one account. Each has `workspace_id`
+ * and `social_account_id`. `messages` are not listed: they belong to a conversation and go
+ * with it (`messages_conversation_fkey ... on delete cascade`); replies and AI suggestions
+ * go with their comment or conversation the same way.
+ */
+const FETCHED_DATA_TABLES = ["comments", "conversations", "analytics_snapshots", "webhook_events"] as const;
+
+export type DeleteMetaUserDataResult = {
+  /** Accounts that were connected with the Meta login. */
+  accounts: number;
+  /** Rows removed from the fetched-data tables (messages removed by cascade are not counted). */
+  deletedRows: number;
+};
+
+/**
+ * Deletes what the app holds for a Meta user who removed the app, for every account
+ * connected with that login, in every workspace:
+ * - the data fetched for the account: comments, conversations with their messages,
+ *   analytics snapshots and stored webhook payloads;
+ * - the stored credentials.
+ * The account row stays (`disconnected`), because the workspace's own posts point at it, and
+ * its pending publishing jobs are cancelled.
+ *
+ * Accounts are matched by the platform's own id (an Instagram professional account) or by
+ * `metadata.metaUserId`, the login's app-scoped id recorded when the account was connected.
+ * Pages connected before that id was recorded are not matched.
+ *
+ * Throws when something could not be deleted, so the caller gives no confirmation. Running
+ * it again for the same user is safe.
  *
  * `userId` comes from a `signed_request` whose signature was verified by the caller.
  */
 export async function deleteMetaUserData(
   input: { userId: string; confirmationCode: string },
   deps: WorkerDeps = {},
-): Promise<{ accounts: number }> {
+): Promise<DeleteMetaUserDataResult> {
   const admin = deps.admin ?? createAdminClient();
   const columns = "id, workspace_id, platform";
 
@@ -360,8 +415,22 @@ export async function deleteMetaUserData(
   const accounts = new Map<string, { id: string; workspace_id: string; platform: string }>();
   for (const row of [...(byAccountId.data ?? []), ...(byLoginId.data ?? [])]) accounts.set(row.id, row);
 
+  let deletedRows = 0;
   for (const account of accounts.values()) {
+    // The workspace id is the one on the matched account row, never anything from the request.
     const ref = { workspaceId: account.workspace_id, accountId: account.id };
+    for (const table of FETCHED_DATA_TABLES) {
+      const { error, count } = await admin
+        .from(table)
+        .delete({ count: "exact" })
+        .eq("workspace_id", account.workspace_id)
+        .eq("social_account_id", account.id);
+      if (error) {
+        logger.error("accounts.data_deletion_failed", { socialAccountId: account.id, table, code: error.code });
+        throw new Error(`The ${table} of a data-deletion request could not be deleted.`);
+      }
+      deletedRows += count ?? 0;
+    }
     await deleteCredentials({ socialAccountId: account.id, workspaceId: account.workspace_id }, { admin });
     await markDisconnected(admin, ref, "Access was removed in the Meta account. Connect the account again to use it.");
     await cancelPendingJobs(admin, ref, "The account's access was removed at Meta.");
@@ -373,7 +442,7 @@ export async function deleteMetaUserData(
     );
   }
 
-  return { accounts: accounts.size };
+  return { accounts: accounts.size, deletedRows };
 }
 
 // ---------------------------------------------------------------------------
@@ -388,12 +457,30 @@ const PAGE_SIZE = 200;
 /** Stop taking new accounts after this long; the route allows 300 seconds. */
 const TIME_BUDGET_MS = 240_000;
 
+/** A token without an expiry date is test-called at most this often. */
+export const TOKEN_CHECK_INTERVAL_DAYS = 7;
+
+/**
+ * One cheap read per platform that proves a stored token still works, without any permission
+ * the connection does not already have. Only platforms listed here are checked.
+ */
+const TOKEN_CHECKERS: Readonly<Partial<Record<PlatformId, (context: AdapterContext) => Promise<void>>>> = {
+  facebook: checkFacebookPageToken,
+};
+
+export type TokenCheckRef = { socialAccountId: string; workspaceId: string; platform: PlatformId };
+
 export type RefreshTokensDeps = WorkerDeps & {
   now?: () => Date;
   /** Defaults to `refreshCredentials` from lib/social/oauth/tokens. */
   refresh?: (ref: { socialAccountId: string; workspaceId: string }) => Promise<RefreshOutcome>;
   /** Defaults to the registry (adapter exists and the platform is enabled). */
   isAvailable?: (platform: PlatformId) => boolean;
+  /**
+   * Test-calls the stored token of an account; resolves when it works and throws the
+   * platform's error otherwise. Defaults to the platform's entry in `TOKEN_CHECKERS`.
+   */
+  checkToken?: (ref: TokenCheckRef) => Promise<void>;
 };
 
 type DueCredential = {
@@ -442,8 +529,12 @@ async function loadAudience(admin: AdminSupabaseClient, workspaceId: string): Pr
  * Idempotent: the refresh takes a per-account lock and every notification has a dedupe key
  * tied to the token it is about, so overlapping runs produce one notification.
  *
- * Not done here: tokens without an expiry date (Facebook Pages) are not test-called,
- * because the adapter contract has no "validate token" call. They are caught on first use.
+ * Afterwards, tokens without an expiry date (Facebook Pages) are test-called with one cheap
+ * read, at most once every `TOKEN_CHECK_INTERVAL_DAYS` per account (the time of the last
+ * good check is kept in `social_accounts.metadata.tokenCheckedAt`; a new connection counts
+ * as checked). An `auth` answer marks the account `needs_reauth` and notifies exactly like a
+ * refused refresh. Any other failure (network, rate limit, platform) changes nothing and the
+ * check is simply tried again on a later run.
  */
 export async function runRefreshTokens(
   ctx: CronJobContext,
@@ -453,6 +544,13 @@ export async function runRefreshTokens(
   const now = deps.now?.() ?? new Date();
   const refresh = deps.refresh ?? ((ref) => refreshCredentials(ref, { admin }));
   const isAvailable = deps.isAvailable ?? isPlatformAvailable;
+  const checkToken =
+    deps.checkToken ??
+    (async (ref: TokenCheckRef) => {
+      const check = TOKEN_CHECKERS[ref.platform];
+      if (!check) return;
+      await check(await getAdapterContext({ socialAccountId: ref.socialAccountId, workspaceId: ref.workspaceId }, { admin }));
+    });
   const horizon = new Date(now.getTime() + REFRESH_SCAN_WINDOW_DAYS * DAY_MS).toISOString();
 
   const stats = {
@@ -465,6 +563,9 @@ export async function runRefreshTokens(
     failed: 0,
     skipped: 0,
     notifications: 0,
+    tokensChecked: 0,
+    tokensInvalid: 0,
+    tokenChecksInconclusive: 0,
     stoppedEarly: false,
   };
   const audiences = new Map<string, WorkspaceAudience>();
@@ -488,6 +589,8 @@ export async function runRefreshTokens(
       entityId: account.id,
       actionUrl: audience.slug ? routes.workspace(audience.slug).accounts() : null,
       dedupeKey: payload.dedupeKey,
+      // Posts are paused until somebody acts, so this one also goes out by email.
+      email: payload.type === "account.needs_reauth",
     });
     if (result.ok) stats.notifications += result.recipients;
   }
@@ -621,6 +724,102 @@ export async function runRefreshTokens(
     }
 
     if (credentials.length < PAGE_SIZE) break;
+  }
+
+  // ---- Tokens without an expiry date: a weekly validity check -------------------------
+  const checkablePlatforms = Object.keys(TOKEN_CHECKERS);
+  const checkDueBefore = now.getTime() - TOKEN_CHECK_INTERVAL_DAYS * DAY_MS;
+  let afterCheckedId: string | null = null;
+
+  check: while (!stats.stoppedEarly && checkablePlatforms.length > 0) {
+    let query = admin
+      .from("social_account_credentials")
+      .select("social_account_id, workspace_id, access_token_expires_at, last_refreshed_at, created_at")
+      .is("access_token_expires_at", null)
+      .order("social_account_id", { ascending: true })
+      .limit(PAGE_SIZE);
+    if (afterCheckedId !== null) query = query.gt("social_account_id", afterCheckedId);
+    const { data: listed, error } = await query;
+    if (error) throw new Error("The credentials without an expiry date could not be listed.");
+    if (!listed || listed.length === 0) break;
+    afterCheckedId = listed[listed.length - 1]?.social_account_id ?? null;
+
+    // Only credentials that really have no expiry date, and only those whose own record is old enough.
+    const candidates = listed.filter((credential) => {
+      if (credential.access_token_expires_at !== null) return false;
+      const stored = Date.parse(credential.last_refreshed_at ?? credential.created_at);
+      return Number.isNaN(stored) || stored <= checkDueBefore;
+    });
+
+    if (candidates.length > 0) {
+      const { data: accounts, error: accountsError } = await admin
+        .from("social_accounts")
+        .select("id, workspace_id, platform, status, display_name, username, metadata")
+        .in(
+          "id",
+          candidates.map((credential) => credential.social_account_id),
+        )
+        .eq("status", "active")
+        .in("platform", checkablePlatforms);
+      if (accountsError) throw new Error("The accounts of non-expiring credentials could not be listed.");
+      const accountsById = new Map((accounts ?? []).map((account) => [account.id, account]));
+
+      for (const credential of candidates) {
+        const account = accountsById.get(credential.social_account_id);
+        if (!account || account.workspace_id !== credential.workspace_id) continue;
+        const platform = account.platform;
+        if (!isPlatformId(platform) || !(platform in TOKEN_CHECKERS) || !isAvailable(platform)) continue;
+
+        const metadata: Record<string, unknown> =
+          typeof account.metadata === "object" && account.metadata !== null && !Array.isArray(account.metadata)
+            ? account.metadata
+            : {};
+        const lastChecked = typeof metadata.tokenCheckedAt === "string" ? Date.parse(metadata.tokenCheckedAt) : Number.NaN;
+        if (!Number.isNaN(lastChecked) && lastChecked > checkDueBefore) continue;
+
+        if (ctx.elapsedMs() > TIME_BUDGET_MS) {
+          stats.stoppedEarly = true;
+          break check;
+        }
+        stats.tokensChecked += 1;
+
+        try {
+          await checkToken({ socialAccountId: account.id, workspaceId: account.workspace_id, platform });
+        } catch (cause) {
+          const failure = toSocialApiError(cause, platform);
+          if (failure.category !== "auth") {
+            // Network, rate limit, platform trouble: says nothing about the token. Try again later.
+            stats.tokenChecksInconclusive += 1;
+            logger.info("accounts.token_check_inconclusive", {
+              socialAccountId: account.id,
+              platform,
+              error: failure.toJSON(),
+            });
+            continue;
+          }
+          stats.tokensInvalid += 1;
+          await admin
+            .from("social_accounts")
+            .update({
+              status: "needs_reauth",
+              last_error: "The platform no longer accepts the login of this account. Reconnect the account.",
+            })
+            .eq("id", account.id)
+            .eq("workspace_id", account.workspace_id);
+          await reportNeedsReauth(account, credential, failure.code ?? "token_invalid");
+          continue;
+        }
+
+        const { error: stampError } = await admin
+          .from("social_accounts")
+          .update({ metadata: toJson({ ...metadata, tokenCheckedAt: now.toISOString() }) })
+          .eq("id", account.id)
+          .eq("workspace_id", account.workspace_id);
+        if (stampError) logger.warn("accounts.token_check_not_recorded", { socialAccountId: account.id, code: stampError.code });
+      }
+    }
+
+    if (listed.length < PAGE_SIZE) break;
   }
 
   return stats;

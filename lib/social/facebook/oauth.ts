@@ -3,9 +3,11 @@ import "server-only";
 import type { z } from "zod";
 
 import { requireEnv } from "@/config/env";
+import { logger } from "@/lib/logger";
 
-import { metaGraphVersion } from "../meta-shared/graph";
-import { Secret, type ConnectableAccount, type TokenSet } from "../types";
+import { toSocialApiError } from "../errors";
+import { metaGraphVersion, metaIdSchema } from "../meta-shared/graph";
+import { Secret, type AdapterContext, type ConnectableAccount, type TokenSet } from "../types";
 
 import { facebookCall } from "./client";
 import { FACEBOOK_DIALOG_HOST, FACEBOOK_SCOPES } from "./constants";
@@ -92,8 +94,33 @@ export async function exchangeFacebookCode(input: { code: string; redirectUri: s
   };
 }
 
-/** The Pages the person manages, each with its own Page token. */
+/**
+ * The app-scoped id of the person who logged in (`GET /me?fields=id`, no extra permission).
+ * It is the `user_id` Meta sends in a data-deletion request, and the only link between that
+ * request and the Pages connected with this login: a Page row stores the Page id only.
+ *
+ * Best effort: a failure here does not stop the connection. The Page is then saved without
+ * `metaUserId` and a later data-deletion request cannot be matched to it automatically.
+ */
+async function readFacebookLoginUserId(tokens: TokenSet): Promise<string | null> {
+  try {
+    const me = await facebookCall(
+      { method: "GET", path: "/me", pathTemplate: "/me", accessToken: tokens.accessToken, query: { fields: "id" } },
+      metaIdSchema,
+    );
+    return me.id;
+  } catch (error) {
+    logger.warn("facebook.login_user_id_unavailable", { error: toSocialApiError(error, "facebook").toJSON() });
+    return null;
+  }
+}
+
+/**
+ * The Pages the person manages, each with its own Page token. Every Page carries the
+ * login's app-scoped user id as `metadata.metaUserId` (see `readFacebookLoginUserId`).
+ */
 export async function listFacebookPages(tokens: TokenSet): Promise<ConnectableAccount[]> {
+  const metaUserId = await readFacebookLoginUserId(tokens);
   const accounts: ConnectableAccount[] = [];
   let after: string | null = null;
   for (let page = 0; page < MAX_ACCOUNT_PAGES; page += 1) {
@@ -107,9 +134,29 @@ export async function listFacebookPages(tokens: TokenSet): Promise<ConnectableAc
       },
       facebookAccountsSchema,
     );
-    accounts.push(...result.data.map((item) => mapFacebookPage(item, tokens)));
+    accounts.push(...result.data.map((item) => mapFacebookPage(item, tokens, metaUserId)));
     after = result.paging?.next && result.paging.cursors?.after ? result.paging.cursors.after : null;
     if (after === null) break;
   }
   return accounts;
+}
+
+/**
+ * Cheap check that a stored Page token still works: `GET /{page-id}?fields=id` with the Page
+ * token. Needs no permission beyond the ones the connection already has. Page tokens have no
+ * expiry date, so this is the only way to notice a revoked one before it is needed.
+ * Throws `SocialApiError`; category `auth` means the Page must be reconnected.
+ */
+export async function checkFacebookPageToken(ctx: AdapterContext): Promise<void> {
+  await facebookCall(
+    {
+      method: "GET",
+      path: `/${ctx.externalAccountId}`,
+      pathTemplate: "/{page-id}",
+      accessToken: ctx.accessToken,
+      query: { fields: "id" },
+      now: ctx.now,
+    },
+    metaIdSchema,
+  );
 }

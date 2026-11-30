@@ -3,6 +3,7 @@ import "server-only";
 import { isPlatformId, type PlatformId } from "@/config/platforms";
 import { fetchMediaAssetsByIds } from "@/features/media/queries";
 import { listWorkspaceMembers } from "@/features/team/queries";
+import { can } from "@/lib/dal/permissions";
 import { requireWorkspace, type WorkspaceContext } from "@/lib/dal/workspace";
 import { logger } from "@/lib/logger";
 import { getPlatformCapabilities } from "@/lib/social/capabilities";
@@ -22,6 +23,7 @@ import {
   type PostFilters,
   type PostListItemDto,
   type PostMediaDto,
+  type PostRejectionDto,
   type PostStatus,
   type PostTargetSummaryDto,
   type PostVariantDto,
@@ -46,7 +48,7 @@ const ACCOUNT_FILTER_LIMIT = 1000;
 type PostsContext = Pick<WorkspaceContext, "supabase" | "workspace" | "user">;
 
 const POST_COLUMNS =
-  "id, author_id, title, content, link_url, status, scheduled_at, timezone, source, campaign_label, approved_by, approved_at, published_at, created_at, updated_at";
+  "id, author_id, title, content, link_url, status, scheduled_at, timezone, source, campaign_label, approved_by, approved_at, rejection_reason, rejected_by, rejected_at, published_at, created_at, updated_at";
 const ACCOUNT_COLUMNS = "id, platform, display_name, username, avatar_url, status";
 
 const ACCOUNT_STATUSES: readonly SocialAccountStatus[] = [
@@ -348,7 +350,11 @@ export async function fetchPost(
   ctx: PostsContext,
   postId: string,
   authors: ReadonlyMap<string, PostAuthorDto> = new Map(),
-  options: { withPreviewUrls?: boolean } = {},
+  options: {
+    withPreviewUrls?: boolean;
+    /** The caller may approve posts, so sees why any post was sent back. Authors always see their own. */
+    includeRejection?: boolean;
+  } = {},
 ): Promise<PostDto | null> {
   const { data: post, error } = await ctx.supabase
     .from("posts")
@@ -438,6 +444,12 @@ export async function fetchPost(
     });
   }
 
+  const isOwn = post.author_id === ctx.user.id;
+  const rejection: PostRejectionDto | null =
+    post.rejection_reason && (isOwn || options.includeRejection === true)
+      ? { reason: post.rejection_reason, by: authorOf(authors, post.rejected_by), at: post.rejected_at }
+      : null;
+
   return {
     id: post.id,
     title: post.title,
@@ -447,9 +459,10 @@ export async function fetchPost(
     status: asPostStatus(post.status),
     source: asSource(post.source),
     author: authorOf(authors, post.author_id),
-    isOwn: post.author_id === ctx.user.id,
+    isOwn,
     approvedBy: authorOf(authors, post.approved_by),
     approvedAt: post.approved_at,
+    rejection,
     scheduledAt: post.scheduled_at,
     timezone: post.timezone,
     publishedAt: post.published_at,
@@ -464,7 +477,7 @@ export async function fetchPost(
 export async function getPost(workspaceSlug: string, postId: string): Promise<PostDto | null> {
   const ctx = await requireWorkspace(workspaceSlug);
   const authors = await authorsBySlug(workspaceSlug);
-  return fetchPost(ctx, postId, authors);
+  return fetchPost(ctx, postId, authors, { includeRejection: can(ctx.role, "posts.approve") });
 }
 
 /** Every member of the workspace, for the author filter of the posts list. */

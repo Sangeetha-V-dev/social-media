@@ -253,109 +253,48 @@ export type ConversationInput = {
 
 const SYNTHETIC_PREFIX = "participant:";
 
-/** Stable key for a conversation known only by the person's id (webhook deliveries). */
+/**
+ * Stable key for a conversation known only by the person's id (webhook deliveries). The
+ * database function `ensure_conversation` stores the same value.
+ */
 export function syntheticConversationId(participantExternalId: string): string {
   return `${SYNTHETIC_PREFIX}${participantExternalId}`;
 }
 
-type ConversationKey = { id: string; external_conversation_id: string; participant_name: string | null };
-
-async function findConversation(
-  db: EngagementDb,
-  account: IngestAccount,
-  input: ConversationInput,
-): Promise<ConversationKey | null> {
-  const columns = "id, external_conversation_id, participant_name";
-  if (input.externalConversationId) {
-    const { data, error } = await db
-      .from("conversations")
-      .select(columns)
-      .eq("workspace_id", account.workspaceId)
-      .eq("social_account_id", account.id)
-      .eq("external_conversation_id", input.externalConversationId)
-      .maybeSingle();
-    check("conversations.find", error);
-    if (data) return data;
-  }
-  if (input.participantExternalId) {
-    const { data, error } = await db
-      .from("conversations")
-      .select(columns)
-      .eq("workspace_id", account.workspaceId)
-      .eq("social_account_id", account.id)
-      .eq("participant_external_id", input.participantExternalId)
-      .order("created_at", { ascending: true })
-      .limit(1);
-    check("conversations.find_by_participant", error);
-    if (data?.[0]) return data[0];
-  }
-  return null;
+/** Arguments left out of an RPC call fall back to the function's default (null). */
+function optional<T>(value: T | null | undefined): T | undefined {
+  return value === null || value === undefined || value === "" ? undefined : value;
 }
 
 /**
- * Finds the conversation with this person on this account, or creates it. A conversation
- * first seen through a webhook (no platform id) is matched by the person's id, and takes the
- * platform's id when the sync job later reads it.
+ * Finds the conversation with this person on this account, or creates it, in one database
+ * call (`ensure_conversation`): there is one conversation per person and account, however many
+ * deliveries arrive at the same time. A conversation first seen through a webhook (no platform
+ * id) is matched by the person's id, and takes the platform's id when the sync job later reads
+ * it.
  */
 export async function ensureConversation(
   db: EngagementDb,
   account: IngestAccount,
   input: ConversationInput,
 ): Promise<{ id: string; created: boolean }> {
-  const externalId =
-    input.externalConversationId ??
-    (input.participantExternalId ? syntheticConversationId(input.participantExternalId) : null);
-  if (!externalId) throw new IngestError("conversations.no_key", null);
-
-  const existing = await findConversation(db, account, input);
-  if (existing) {
-    const adoptExternalId =
-      input.externalConversationId !== null &&
-      existing.external_conversation_id.startsWith(SYNTHETIC_PREFIX) &&
-      existing.external_conversation_id !== input.externalConversationId;
-    const patch = {
-      ...(input.participantName && input.participantName !== existing.participant_name
-        ? { participant_name: input.participantName }
-        : {}),
-      ...(input.participantAvatarUrl ? { participant_avatar_url: input.participantAvatarUrl } : {}),
-      ...(adoptExternalId && input.externalConversationId
-        ? { external_conversation_id: input.externalConversationId }
-        : {}),
-    };
-    if (Object.keys(patch).length > 0) {
-      const { error } = await db
-        .from("conversations")
-        .update(patch)
-        .eq("workspace_id", account.workspaceId)
-        .eq("id", existing.id);
-      // 23505: another row already holds the platform id. Keep this row as it is.
-      if (error && error.code !== "23505") check("conversations.update", error);
-    }
-    return { id: existing.id, created: false };
+  if (!input.externalConversationId && !input.participantExternalId) {
+    throw new IngestError("conversations.no_key", null);
   }
 
-  const { data: created, error } = await db
-    .from("conversations")
-    .upsert(
-      {
-        workspace_id: account.workspaceId,
-        social_account_id: account.id,
-        platform: account.platform,
-        external_conversation_id: externalId,
-        participant_external_id: input.participantExternalId,
-        participant_name: input.participantName ?? null,
-        participant_avatar_url: input.participantAvatarUrl ?? null,
-      },
-      { onConflict: "social_account_id,external_conversation_id", ignoreDuplicates: true },
-    )
-    .select("id");
-  check("conversations.insert", error);
-  if (created?.[0]) return { id: created[0].id, created: true };
+  const { data, error } = await db.rpc("ensure_conversation", {
+    p_workspace_id: account.workspaceId,
+    p_social_account_id: account.id,
+    p_external_conversation_id: optional(input.externalConversationId),
+    p_participant_external_id: optional(input.participantExternalId),
+    p_participant_name: optional(input.participantName),
+    p_participant_avatar_url: optional(input.participantAvatarUrl),
+  });
+  check("conversations.ensure", error);
 
-  // Lost a race with another delivery of the same conversation.
-  const raced = await findConversation(db, account, { ...input, externalConversationId: externalId });
-  if (!raced) throw new IngestError("conversations.missing_after_conflict", null);
-  return { id: raced.id, created: false };
+  const row = data?.[0];
+  if (!row) throw new IngestError("conversations.ensure_returned_nothing", null);
+  return { id: row.conversation_id, created: row.created };
 }
 
 export type IngestMessageOptions = {
@@ -373,8 +312,15 @@ function attachmentsJson(message: NormalisedMessage): NonNullable<Json> {
 }
 
 /**
- * Inserts the message once and, when it is new, updates the conversation's summary columns:
- * last message, unread count, last inbound time and the reply window.
+ * Stores the message once and moves the conversation's summary columns (last message, unread
+ * count, last inbound time, reply window) in the same transaction (`ingest_message`).
+ *
+ * - A message that is already stored changes nothing, so a repeated delivery never counts twice.
+ * - The unread count is incremented in the database, so two deliveries at the same time cannot
+ *   lose one; the preview only advances when this message is at least as new as the newest
+ *   one stored. An older message that arrives late (first sync, retries) is history.
+ * - Either the message and the summary are both written or neither is: there is no half-done
+ *   state for a retry to repair.
  */
 export async function ingestMessage(
   db: EngagementDb,
@@ -384,109 +330,26 @@ export async function ingestMessage(
   options: IngestMessageOptions = {},
 ): Promise<IngestResult> {
   const inbound = message.direction === "inbound";
-  const { data: created, error: insertError } = await db
-    .from("messages")
-    .upsert(
-      {
-        workspace_id: account.workspaceId,
-        conversation_id: conversationId,
-        external_message_id: message.externalMessageId,
-        direction: message.direction,
-        sender_type: inbound ? "contact" : (options.senderType ?? "member"),
-        sent_by: inbound ? null : (options.sentBy ?? null),
-        message_type: message.messageType,
-        body: message.body,
-        attachments: attachmentsJson(message),
-        status: inbound ? "received" : "sent",
-        platform_created_at: message.platformCreatedAt.toISOString(),
-      },
-      { onConflict: "conversation_id,external_message_id", ignoreDuplicates: true },
-    )
-    .select("id");
-  check("messages.insert", insertError);
+  const { data, error } = await db.rpc("ingest_message", {
+    p_workspace_id: account.workspaceId,
+    p_conversation_id: conversationId,
+    p_external_message_id: message.externalMessageId,
+    p_direction: message.direction,
+    p_message_type: message.messageType,
+    p_platform_created_at: message.platformCreatedAt.toISOString(),
+    p_preview: buildMessagePreview(message),
+    p_body: message.body ?? undefined,
+    p_attachments: attachmentsJson(message),
+    // The reply window depends on the platform's messaging policy, which lives in the app.
+    p_reply_window_expires_at: inbound
+      ? (computeReplyWindowExpiry(account.platform, message.platformCreatedAt)?.toISOString() ?? undefined)
+      : undefined,
+    p_sender_type: inbound ? undefined : (options.senderType ?? "member"),
+    p_sent_by: inbound ? undefined : optional(options.sentBy),
+  });
+  check("messages.ingest", error);
 
-  const insertedId = created?.[0]?.id;
-  if (!insertedId) {
-    // Already stored (webhook echo of a message sent from this app, or a repeated delivery).
-    if (!inbound && options.sentBy) {
-      const { error } = await db
-        .from("messages")
-        .update({ sent_by: options.sentBy, sender_type: options.senderType ?? "member" })
-        .eq("workspace_id", account.workspaceId)
-        .eq("conversation_id", conversationId)
-        .eq("external_message_id", message.externalMessageId)
-        .is("sent_by", null);
-      check("messages.update_sender", error);
-    }
-    const { data: existing, error } = await db
-      .from("messages")
-      .select("id")
-      .eq("workspace_id", account.workspaceId)
-      .eq("conversation_id", conversationId)
-      .eq("external_message_id", message.externalMessageId)
-      .maybeSingle();
-    check("messages.find", error);
-    if (!existing) throw new IngestError("messages.missing_after_conflict", null);
-    // An earlier attempt may have stored the message and failed before the summary: finish it.
-    await applyMessageToConversation(db, account, conversationId, message, { repair: true });
-    return { id: existing.id, inserted: false };
-  }
-
-  await applyMessageToConversation(db, account, conversationId, message);
-  return { id: insertedId, inserted: true };
-}
-
-async function applyMessageToConversation(
-  db: EngagementDb,
-  account: IngestAccount,
-  conversationId: string,
-  message: NormalisedMessage,
-  options: { repair?: boolean } = {},
-): Promise<void> {
-  const { data: conversation, error: readError } = await db
-    .from("conversations")
-    .select("unread_count, last_message_at, last_inbound_at, status")
-    .eq("workspace_id", account.workspaceId)
-    .eq("id", conversationId)
-    .maybeSingle();
-  check("conversations.read", readError);
-  if (!conversation) return;
-
-  const at = message.platformCreatedAt.getTime();
-  const lastMessageAt = conversation.last_message_at ? Date.parse(conversation.last_message_at) : null;
-  const lastInboundAt = conversation.last_inbound_at ? Date.parse(conversation.last_inbound_at) : null;
-  // Repair (the message was already stored): the summary is behind only when it is strictly
-  // older than this message. Applying it a second time would count the message twice.
-  if (options.repair && lastMessageAt !== null && at <= lastMessageAt) return;
-  const isNewest = lastMessageAt === null || at >= lastMessageAt;
-  const inbound = message.direction === "inbound";
-
-  const patch: Database["public"]["Tables"]["conversations"]["Update"] = {};
-  if (isNewest) {
-    patch.last_message_at = message.platformCreatedAt.toISOString();
-    patch.last_message_preview = buildMessagePreview(message);
-  }
-  if (inbound) {
-    if (lastInboundAt === null || at > lastInboundAt) {
-      patch.last_inbound_at = message.platformCreatedAt.toISOString();
-      patch.reply_window_expires_at =
-        computeReplyWindowExpiry(account.platform, message.platformCreatedAt)?.toISOString() ?? null;
-    }
-    // Older messages that arrive late (first sync, retries) are history, not unread mail.
-    if (isNewest) {
-      patch.unread_count = conversation.unread_count + 1;
-      if (conversation.status === "closed") patch.status = "open";
-    }
-  } else if (isNewest && conversation.unread_count > 0) {
-    // The account answered after the last inbound message: nothing is waiting.
-    patch.unread_count = 0;
-  }
-
-  if (Object.keys(patch).length === 0) return;
-  const { error } = await db
-    .from("conversations")
-    .update(patch)
-    .eq("workspace_id", account.workspaceId)
-    .eq("id", conversationId);
-  check("conversations.apply_message", error);
+  const row = data?.[0];
+  if (!row) throw new IngestError("messages.ingest_returned_nothing", null);
+  return { id: row.message_id, inserted: row.inserted };
 }

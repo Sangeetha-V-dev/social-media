@@ -33,14 +33,14 @@ isOneToOne: false
                   ]
                 },"ai_generations": {
                   Row: {
-                    "created_at": string,"credits_used": number,"error_message": string | null,"id": string,"input": NonNullable<Json>,"input_tokens": number | null,"kind": string,"model": string,"output": Json | null,"output_tokens": number | null,"prompt_version": string,"provider": string,"status": string,"user_id": string | null,"workspace_id": string
+                    "created_at": string,"credits_used": number,"error_message": string | null,"finish_reason": string | null,"id": string,"input": NonNullable<Json>,"input_tokens": number | null,"kind": string,"latency_ms": number | null,"model": string,"output": Json | null,"output_tokens": number | null,"prompt_version": string,"provider": string,"provider_request_id": string | null,"repaired": boolean,"status": string,"user_id": string | null,"workspace_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "created_at"?: string,"credits_used"?: number,"error_message"?: string | null,"id"?: string,"input": NonNullable<Json>,"input_tokens"?: number | null,"kind": string,"model": string,"output"?: Json | null,"output_tokens"?: number | null,"prompt_version": string,"provider": string,"status": string,"user_id"?: string | null,"workspace_id": string
+                    "created_at"?: string,"credits_used"?: number,"error_message"?: string | null,"finish_reason"?: string | null,"id"?: string,"input": NonNullable<Json>,"input_tokens"?: number | null,"kind": string,"latency_ms"?: number | null,"model": string,"output"?: Json | null,"output_tokens"?: number | null,"prompt_version": string,"provider": string,"provider_request_id"?: string | null,"repaired"?: boolean,"status": string,"user_id"?: string | null,"workspace_id": string
                   }
                   Update: {
-                    "created_at"?: string,"credits_used"?: number,"error_message"?: string | null,"id"?: string,"input"?: NonNullable<Json>,"input_tokens"?: number | null,"kind"?: string,"model"?: string,"output"?: Json | null,"output_tokens"?: number | null,"prompt_version"?: string,"provider"?: string,"status"?: string,"user_id"?: string | null,"workspace_id"?: string
+                    "created_at"?: string,"credits_used"?: number,"error_message"?: string | null,"finish_reason"?: string | null,"id"?: string,"input"?: NonNullable<Json>,"input_tokens"?: number | null,"kind"?: string,"latency_ms"?: number | null,"model"?: string,"output"?: Json | null,"output_tokens"?: number | null,"prompt_version"?: string,"provider"?: string,"provider_request_id"?: string | null,"repaired"?: boolean,"status"?: string,"user_id"?: string | null,"workspace_id"?: string
                   }
                   Relationships: [
                     {
@@ -461,14 +461,14 @@ isOneToOne: false
                   ]
                 },"posts": {
                   Row: {
-                    "ai_generation_id": string | null,"approved_at": string | null,"approved_by": string | null,"author_id": string | null,"campaign_label": string | null,"content": string,"created_at": string,"deleted_at": string | null,"id": string,"link_url": string | null,"published_at": string | null,"scheduled_at": string | null,"source": string,"status": string,"timezone": string | null,"title": string | null,"updated_at": string,"workspace_id": string
+                    "ai_generation_id": string | null,"approved_at": string | null,"approved_by": string | null,"author_id": string | null,"campaign_label": string | null,"content": string,"created_at": string,"deleted_at": string | null,"id": string,"link_url": string | null,"published_at": string | null,"rejected_at": string | null,"rejected_by": string | null,"rejection_reason": string | null,"scheduled_at": string | null,"source": string,"status": string,"timezone": string | null,"title": string | null,"updated_at": string,"workspace_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "ai_generation_id"?: string | null,"approved_at"?: string | null,"approved_by"?: string | null,"author_id"?: string | null,"campaign_label"?: string | null,"content"?: string,"created_at"?: string,"deleted_at"?: string | null,"id"?: string,"link_url"?: string | null,"published_at"?: string | null,"scheduled_at"?: string | null,"source"?: string,"status"?: string,"timezone"?: string | null,"title"?: string | null,"updated_at"?: string,"workspace_id": string
+                    "ai_generation_id"?: string | null,"approved_at"?: string | null,"approved_by"?: string | null,"author_id"?: string | null,"campaign_label"?: string | null,"content"?: string,"created_at"?: string,"deleted_at"?: string | null,"id"?: string,"link_url"?: string | null,"published_at"?: string | null,"rejected_at"?: string | null,"rejected_by"?: string | null,"rejection_reason"?: string | null,"scheduled_at"?: string | null,"source"?: string,"status"?: string,"timezone"?: string | null,"title"?: string | null,"updated_at"?: string,"workspace_id": string
                   }
                   Update: {
-                    "ai_generation_id"?: string | null,"approved_at"?: string | null,"approved_by"?: string | null,"author_id"?: string | null,"campaign_label"?: string | null,"content"?: string,"created_at"?: string,"deleted_at"?: string | null,"id"?: string,"link_url"?: string | null,"published_at"?: string | null,"scheduled_at"?: string | null,"source"?: string,"status"?: string,"timezone"?: string | null,"title"?: string | null,"updated_at"?: string,"workspace_id"?: string
+                    "ai_generation_id"?: string | null,"approved_at"?: string | null,"approved_by"?: string | null,"author_id"?: string | null,"campaign_label"?: string | null,"content"?: string,"created_at"?: string,"deleted_at"?: string | null,"id"?: string,"link_url"?: string | null,"published_at"?: string | null,"rejected_at"?: string | null,"rejected_by"?: string | null,"rejection_reason"?: string | null,"scheduled_at"?: string | null,"source"?: string,"status"?: string,"timezone"?: string | null,"title"?: string | null,"updated_at"?: string,"workspace_id"?: string
                   }
                   Relationships: [
                     {
@@ -486,6 +486,12 @@ isOneToOne: false
     },{
       foreignKeyName: "posts_author_id_fkey"
       columns: ["author_id"]
+isOneToOne: false
+      referencedRelation: "profiles"
+      referencedColumns: ["id"]
+    },{
+      foreignKeyName: "posts_rejected_by_fkey"
+      columns: ["rejected_by"]
 isOneToOne: false
       referencedRelation: "profiles"
       referencedColumns: ["id"]
@@ -711,14 +717,14 @@ isOneToOne: false
                   ]
                 },"social_accounts": {
                   Row: {
-                    "account_type": string,"avatar_url": string | null,"capabilities": NonNullable<Json>,"connected_by": string | null,"created_at": string,"display_name": string,"external_account_id": string,"granted_scopes": (string)[],"id": string,"last_error": string | null,"last_synced_at": string | null,"metadata": NonNullable<Json>,"platform": string,"profile_url": string | null,"status": string,"token_expires_at": string | null,"updated_at": string,"username": string | null,"workspace_id": string
+                    "account_type": string,"avatar_url": string | null,"capabilities": NonNullable<Json>,"connected_by": string | null,"created_at": string,"display_name": string,"engagement_sync_attempted_at": string | null,"engagement_synced_at": string | null,"external_account_id": string,"granted_scopes": (string)[],"id": string,"last_error": string | null,"last_synced_at": string | null,"metadata": NonNullable<Json>,"platform": string,"profile_url": string | null,"status": string,"token_expires_at": string | null,"updated_at": string,"username": string | null,"workspace_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "account_type": string,"avatar_url"?: string | null,"capabilities"?: NonNullable<Json>,"connected_by"?: string | null,"created_at"?: string,"display_name": string,"external_account_id": string,"granted_scopes"?: (string)[],"id"?: string,"last_error"?: string | null,"last_synced_at"?: string | null,"metadata"?: NonNullable<Json>,"platform": string,"profile_url"?: string | null,"status"?: string,"token_expires_at"?: string | null,"updated_at"?: string,"username"?: string | null,"workspace_id": string
+                    "account_type": string,"avatar_url"?: string | null,"capabilities"?: NonNullable<Json>,"connected_by"?: string | null,"created_at"?: string,"display_name": string,"engagement_sync_attempted_at"?: string | null,"engagement_synced_at"?: string | null,"external_account_id": string,"granted_scopes"?: (string)[],"id"?: string,"last_error"?: string | null,"last_synced_at"?: string | null,"metadata"?: NonNullable<Json>,"platform": string,"profile_url"?: string | null,"status"?: string,"token_expires_at"?: string | null,"updated_at"?: string,"username"?: string | null,"workspace_id": string
                   }
                   Update: {
-                    "account_type"?: string,"avatar_url"?: string | null,"capabilities"?: NonNullable<Json>,"connected_by"?: string | null,"created_at"?: string,"display_name"?: string,"external_account_id"?: string,"granted_scopes"?: (string)[],"id"?: string,"last_error"?: string | null,"last_synced_at"?: string | null,"metadata"?: NonNullable<Json>,"platform"?: string,"profile_url"?: string | null,"status"?: string,"token_expires_at"?: string | null,"updated_at"?: string,"username"?: string | null,"workspace_id"?: string
+                    "account_type"?: string,"avatar_url"?: string | null,"capabilities"?: NonNullable<Json>,"connected_by"?: string | null,"created_at"?: string,"display_name"?: string,"engagement_sync_attempted_at"?: string | null,"engagement_synced_at"?: string | null,"external_account_id"?: string,"granted_scopes"?: (string)[],"id"?: string,"last_error"?: string | null,"last_synced_at"?: string | null,"metadata"?: NonNullable<Json>,"platform"?: string,"profile_url"?: string | null,"status"?: string,"token_expires_at"?: string | null,"updated_at"?: string,"username"?: string | null,"workspace_id"?: string
                   }
                   Relationships: [
                     {
@@ -771,14 +777,14 @@ isOneToOne: false
                   ]
                 },"webhook_events": {
                   Row: {
-                    "dedupe_key": string,"error_message": string | null,"id": string,"payload": NonNullable<Json>,"platform": string,"processed_at": string | null,"received_at": string,"social_account_id": string | null,"status": string,"workspace_id": string | null
+                    "attempts": number,"dedupe_key": string,"error_message": string | null,"id": string,"next_attempt_at": string | null,"payload": NonNullable<Json>,"platform": string,"processed_at": string | null,"received_at": string,"social_account_id": string | null,"status": string,"workspace_id": string | null
                   }
                   ComputedFields: never
                   Insert: {
-                    "dedupe_key": string,"error_message"?: string | null,"id"?: string,"payload": NonNullable<Json>,"platform": string,"processed_at"?: string | null,"received_at"?: string,"social_account_id"?: string | null,"status"?: string,"workspace_id"?: string | null
+                    "attempts"?: number,"dedupe_key": string,"error_message"?: string | null,"id"?: string,"next_attempt_at"?: string | null,"payload": NonNullable<Json>,"platform": string,"processed_at"?: string | null,"received_at"?: string,"social_account_id"?: string | null,"status"?: string,"workspace_id"?: string | null
                   }
                   Update: {
-                    "dedupe_key"?: string,"error_message"?: string | null,"id"?: string,"payload"?: NonNullable<Json>,"platform"?: string,"processed_at"?: string | null,"received_at"?: string,"social_account_id"?: string | null,"status"?: string,"workspace_id"?: string | null
+                    "attempts"?: number,"dedupe_key"?: string,"error_message"?: string | null,"id"?: string,"next_attempt_at"?: string | null,"payload"?: NonNullable<Json>,"platform"?: string,"processed_at"?: string | null,"received_at"?: string,"social_account_id"?: string | null,"status"?: string,"workspace_id"?: string | null
                   }
                   Relationships: [
                     {
@@ -893,6 +899,9 @@ isOneToOne: false
               "accounts_reporting": number,"avg_engagement_rate": number,"clicks": number,"comments_count": number,"followers": number,"impressions": number,"likes": number,"reach": number,"saves": number,"shares": number,"snapshot_date": string,"views": number
             }[]
                            },
+"analytics_top_posts":
+{ Args: { "p_account_ids"?: (string)[],"p_from": string,"p_limit"?: number,"p_to": string,"p_workspace_id": string }; Returns: Json
+                           },
 "cancel_scheduled_post":
 { Args: { "p_post_id": string }; Returns: undefined
                            },
@@ -955,6 +964,9 @@ isOneToOne: false
 "complete_publish_job":
 { Args: { "p_external_post_id": string,"p_external_post_url": string,"p_job_id": string }; Returns: undefined
                            },
+"consume_ai_credits":
+{ Args: { "p_amount": number,"p_limit"?: number,"p_workspace_id": string }; Returns: Json
+                           },
 "continue_publish_job":
 { Args: { "p_job_id": string,"p_next_attempt_at": string,"p_platform_state": Json }; Returns: undefined
                            },
@@ -997,6 +1009,11 @@ isOneToOne: false
                            },
 "enable_workflow_auto_send":
 { Args: { "p_daily_cap": number,"p_workflow_id": string }; Returns: undefined
+                           },
+"ensure_conversation":
+{ Args: { "p_external_conversation_id"?: string,"p_participant_avatar_url"?: string,"p_participant_external_id"?: string,"p_participant_name"?: string,"p_social_account_id": string,"p_workspace_id": string }; Returns: {
+              "conversation_id": string,"created": boolean
+            }[]
                            },
 "fail_missed_publish_jobs":
 { Args: { "p_default_hours"?: number }; Returns: {
@@ -1051,8 +1068,19 @@ isOneToOne: false
 "increment_usage":
 { Args: { "p_amount": number,"p_metric": string,"p_workspace_id": string }; Returns: number
                            },
+"ingest_message":
+{ Args: { "p_attachments"?: Json,"p_body"?: string,"p_conversation_id": string,"p_direction": string,"p_external_message_id": string,"p_message_type": string,"p_platform_created_at": string,"p_preview": string,"p_reply_window_expires_at"?: string,"p_sender_type"?: string,"p_sent_by"?: string,"p_workspace_id": string }; Returns: {
+              "inserted": boolean,"message_id": string
+            }[]
+                           },
 "mark_publish_job_needs_verification":
 { Args: { "p_job_id": string,"p_message": string }; Returns: undefined
+                           },
+"promote_prediction_model":
+{ Args: { "p_model_id": string }; Returns: undefined
+                           },
+"reject_post":
+{ Args: { "p_post_id": string,"p_reason": string }; Returns: undefined
                            },
 "release_publish_jobs":
 { Args: { "p_job_ids": (string)[],"p_worker_id": string }; Returns: number
@@ -1080,6 +1108,9 @@ isOneToOne: false
                            },
 "start_job_run":
 { Args: { "p_job_name": string,"p_run_id": string }; Returns: undefined
+                           },
+"update_post_with_variants":
+{ Args: { "p_expected_updated_at"?: string,"p_payload": Json,"p_post_id": string }; Returns: string
                            }
           }
           Enums: {

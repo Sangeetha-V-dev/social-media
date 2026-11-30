@@ -33,7 +33,15 @@ const DEFAULTS: Readonly<Record<string, Row>> = {
     assigned_to: null,
   },
   messages: {},
-  webhook_events: { status: "received", workspace_id: null, social_account_id: null, error_message: null, processed_at: null },
+  webhook_events: {
+    status: "received",
+    workspace_id: null,
+    social_account_id: null,
+    error_message: null,
+    processed_at: null,
+    attempts: 0,
+    next_attempt_at: null,
+  },
 };
 
 function compare(a: unknown, b: unknown): number {
@@ -68,16 +76,28 @@ function splitTopLevel(expression: string): string[] {
   return parts;
 }
 
+/** Text comparison, except when the stored value is a number. */
+function ordered(left: unknown, right: string): number {
+  if (typeof left === "number" && right.trim() !== "" && Number.isFinite(Number(right))) return left - Number(right);
+  return compare(String(left), right);
+}
+
 function term(expression: string): Filter {
   if (expression.startsWith("and(") && expression.endsWith(")")) {
     const filters = splitTopLevel(expression.slice(4, -1)).map(term);
     return (row) => filters.every((filter) => filter(row));
   }
+  if (expression.startsWith("or(") && expression.endsWith(")")) {
+    const filters = splitTopLevel(expression.slice(3, -1)).map(term);
+    return (row) => filters.some((filter) => filter(row));
+  }
   const [column = "", operator = "", ...rest] = expression.split(".");
   const value = unquote(rest.join("."));
+  if (operator === "is" && value === "null") return (row) => (row[column] ?? null) === null;
   if (operator === "eq") return (row) => String(row[column]) === value;
-  if (operator === "lt") return (row) => row[column] != null && String(row[column]) < value;
-  if (operator === "gt") return (row) => row[column] != null && String(row[column]) > value;
+  if (operator === "lt") return (row) => row[column] != null && ordered(row[column], value) < 0;
+  if (operator === "lte") return (row) => row[column] != null && ordered(row[column], value) <= 0;
+  if (operator === "gt") return (row) => row[column] != null && ordered(row[column], value) > 0;
   throw new Error(`Fake database: unsupported filter "${expression}"`);
 }
 
@@ -285,6 +305,121 @@ export class FakeEngagementDb {
       update: (payload: Row) => new FakeQuery(this, table, "update", payload),
       delete: () => new FakeQuery(this, table, "delete", null),
     };
+  }
+
+  /**
+   * The engagement database functions, with the rules of the SQL
+   * (supabase/migrations/…_followups.sql): one conversation per participant and account, a
+   * message stored once, and a summary that never moves backwards.
+   */
+  rpc(name: string, args: Row): Promise<Result> {
+    return Promise.resolve().then(() => {
+      const failure = this.failNext.get(`rpc:${name}`);
+      if (failure) {
+        this.failNext.delete(`rpc:${name}`);
+        return { data: null, error: { code: "XX000", message: failure } };
+      }
+      if (name === "ensure_conversation") return this.ensureConversation(args);
+      if (name === "ingest_message") return this.ingestMessage(args);
+      throw new Error(`Fake database: unsupported function "${name}"`);
+    });
+  }
+
+  private ensureConversation(args: Row): Result {
+    const real = (args.p_external_conversation_id as string | undefined) ?? null;
+    const participant = (args.p_participant_external_id as string | undefined) ?? null;
+    if (!real && !participant) return { data: null, error: { code: "22023", message: "VALIDATION" } };
+    const account = this.rows("social_accounts").find(
+      (row) => row.id === args.p_social_account_id && row.workspace_id === args.p_workspace_id,
+    );
+    if (!account) return { data: null, error: { code: "P0002", message: "NOT_FOUND" } };
+
+    const own = this.rows("conversations").filter((row) => row.social_account_id === args.p_social_account_id);
+    const existing =
+      (real ? own.find((row) => row.external_conversation_id === real) : undefined) ??
+      (participant ? own.find((row) => row.participant_external_id === participant) : undefined);
+    if (existing) {
+      if (args.p_participant_name) existing.participant_name = args.p_participant_name;
+      if (args.p_participant_avatar_url) existing.participant_avatar_url = args.p_participant_avatar_url;
+      const synthetic = String(existing.external_conversation_id).startsWith("participant:");
+      if (real && synthetic && !own.some((row) => row.external_conversation_id === real)) {
+        existing.external_conversation_id = real;
+      }
+      if (participant && existing.participant_external_id == null) existing.participant_external_id = participant;
+      return { data: [{ conversation_id: existing.id, created: false }], error: null };
+    }
+
+    const now = this.now().toISOString();
+    const created: Row = {
+      id: randomUUID(),
+      created_at: now,
+      updated_at: now,
+      ...DEFAULTS.conversations,
+      workspace_id: args.p_workspace_id,
+      social_account_id: args.p_social_account_id,
+      platform: account.platform,
+      external_conversation_id: real ?? `participant:${participant}`,
+      participant_external_id: participant,
+      participant_name: args.p_participant_name ?? null,
+      participant_avatar_url: args.p_participant_avatar_url ?? null,
+    };
+    this.rows("conversations").push(created);
+    this.inserts.push({ table: "conversations", row: created });
+    return { data: [{ conversation_id: created.id, created: true }], error: null };
+  }
+
+  private ingestMessage(args: Row): Result {
+    const conversation = this.rows("conversations").find(
+      (row) => row.id === args.p_conversation_id && row.workspace_id === args.p_workspace_id,
+    );
+    if (!conversation) return { data: null, error: { code: "P0002", message: "NOT_FOUND" } };
+
+    const inbound = args.p_direction === "inbound";
+    const senderType = inbound ? "contact" : ((args.p_sender_type as string | undefined) ?? "member");
+    const sentBy = inbound ? null : ((args.p_sent_by as string | undefined) ?? null);
+    const stored = this.rows("messages").find(
+      (row) => row.conversation_id === conversation.id && row.external_message_id === args.p_external_message_id,
+    );
+    if (stored) {
+      if (!inbound && sentBy && stored.sent_by == null) Object.assign(stored, { sent_by: sentBy, sender_type: senderType });
+      return { data: [{ message_id: stored.id, inserted: false }], error: null };
+    }
+
+    const now = this.now().toISOString();
+    const at = new Date(args.p_platform_created_at as string);
+    const message: Row = {
+      id: randomUUID(),
+      created_at: now,
+      updated_at: now,
+      workspace_id: args.p_workspace_id,
+      conversation_id: conversation.id,
+      external_message_id: args.p_external_message_id,
+      direction: args.p_direction,
+      sender_type: senderType,
+      sent_by: sentBy,
+      message_type: args.p_message_type,
+      body: args.p_body ?? null,
+      attachments: args.p_attachments ?? [],
+      status: inbound ? "received" : "sent",
+      platform_created_at: at.toISOString(),
+    };
+    this.rows("messages").push(message);
+    this.inserts.push({ table: "messages", row: message });
+
+    const lastMessageAt = conversation.last_message_at ? Date.parse(conversation.last_message_at as string) : null;
+    const lastInboundAt = conversation.last_inbound_at ? Date.parse(conversation.last_inbound_at as string) : null;
+    const newest = lastMessageAt === null || at.getTime() >= lastMessageAt;
+    if (inbound && (lastInboundAt === null || at.getTime() > lastInboundAt)) {
+      conversation.last_inbound_at = at.toISOString();
+      conversation.reply_window_expires_at = args.p_reply_window_expires_at ?? null;
+    }
+    if (newest) {
+      conversation.last_message_at = at.toISOString();
+      conversation.last_message_preview = Array.from(String(args.p_preview ?? "")).slice(0, 140).join("");
+      conversation.unread_count = inbound ? (conversation.unread_count as number) + 1 : 0;
+      if (inbound && conversation.status === "closed") conversation.status = "open";
+    }
+    return { data: [{ message_id: message.id, inserted: true }], error: null };
   }
 
   /** The fake typed as the Supabase client, for passing as a dependency. */

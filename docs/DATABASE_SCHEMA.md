@@ -282,10 +282,12 @@ Unique: (`workspace_id`, `email`) where `status = 'pending'`.
 | `metadata` | jsonb | not null default `'{}'`. Non-secret platform data (linked Page ID, channel title…) |
 | `token_expires_at` | timestamptz | Copy of the expiry for the UI. Not secret |
 | `connected_by` | uuid | FK → `profiles` on delete set null |
-| `last_synced_at` | timestamptz | |
+| `last_synced_at` | timestamptz | Last successful sync, shown as "last synced" |
+| `engagement_synced_at` | timestamptz | Last successful engagement poll (comments, inbox) |
+| `engagement_sync_attempted_at` | timestamptz | Last engagement poll, failed or not. The sync job visits accounts by this column, oldest first, so a failing account does not stay at the front |
 | `last_error` | text | Short, user-safe message |
 
-Unique: (`workspace_id`, `platform`, `external_account_id`). Indexes: (`workspace_id`, `status`), (`status`, `token_expires_at`).
+Unique: (`workspace_id`, `platform`, `external_account_id`). Indexes: (`workspace_id`, `status`), (`status`, `token_expires_at`), (`engagement_sync_attempted_at` nulls first, `id`).
 **No token columns here.** This table is safe to read from the browser.
 
 ### 4.7 `social_account_credentials`
@@ -366,10 +368,14 @@ Indexes: (`workspace_id`, `created_at desc`) where `deleted_at is null`; GIN on 
 | `campaign_label` | text | Free label to group posts |
 | `approved_by` | uuid | FK → `profiles` on delete set null |
 | `approved_at` | timestamptz | |
+| `rejection_reason` | text | Why an approver sent the post back. Max 500 characters. Written only by `reject_post()`; cleared by the status guard when the post leaves `draft` (submitted again, approved, scheduled) |
+| `rejected_by` | uuid | FK → `profiles` on delete set null |
+| `rejected_at` | timestamptz | |
 | `published_at` | timestamptz | When the last variant finished |
 | `deleted_at` | timestamptz | Soft delete |
 
-Indexes: (`workspace_id`, `status`, `scheduled_at`), (`workspace_id`, `created_at desc`), `author_id`.
+Indexes: (`workspace_id`, `status`, `scheduled_at`), (`workspace_id`, `created_at desc`), `author_id`, `rejected_by`.
+The rejection columns are not in the update grant of `authenticated`. Every member can read them through RLS like the rest of the post; the app shows the reason only to the author and to members who may approve posts.
 `posts.status` is a **summary** computed from its variants by the function `private.recompute_post_status(post_id)` (called by the publisher), never set directly by the browser.
 
 ### 4.11 `post_variants`
@@ -494,7 +500,8 @@ Unique: (`scheduled_post_id`, `attempt_number`). Indexes: (`workspace_id`, `star
 | `replied_by` | uuid | FK → `profiles` on delete set null |
 | `platform_created_at` | timestamptz | not null |
 
-Unique: (`social_account_id`, `external_comment_id`). Indexes: (`workspace_id`, `status`, `platform_created_at desc`), `post_variant_id`, `parent_comment_id`.
+Unique: (`social_account_id`, `external_comment_id`). Indexes: (`workspace_id`, `status`, `platform_created_at desc`), `post_variant_id`, `parent_comment_id`, (`social_account_id`, `external_post_id`, `platform_created_at desc`) for the sync cursor, and a partial index (`workspace_id`, `platform_created_at desc`, `id desc`) where `direction = 'inbound'` and `status in ('new', 'read', 'replied')` for the default list.
+With a user session `status` can only be set to `new`, `read` or `archived` (`replied` and `deleted` are results of a platform call and are written by the server), and `assigned_to` must be an active member of the same workspace or null (trigger `comments_guard_user_update`).
 
 ### 4.16 `conversations`
 
@@ -516,7 +523,9 @@ Unique: (`social_account_id`, `external_comment_id`). Indexes: (`workspace_id`, 
 | `reply_window_expires_at` | timestamptz | Null when the platform has no window |
 | `assigned_to` | uuid | FK → `profiles` on delete set null |
 
-Unique: (`social_account_id`, `external_conversation_id`). Index: (`workspace_id`, `status`, `last_message_at desc`).
+Unique: (`social_account_id`, `external_conversation_id`), and (`social_account_id`, `participant_external_id`) where the participant id is not null: one conversation per person and account. Indexes: (`workspace_id`, `status`, `last_message_at desc`), (`social_account_id`, `last_message_at desc`), partial (`workspace_id`) where `unread_count > 0`.
+A conversation first seen through a webhook has no thread id yet and is stored with `external_conversation_id = 'participant:<id>'`; `ensure_conversation()` replaces it with the platform's thread id when the sync job learns it. Rows are created by `ensure_conversation()` and their summary columns are moved by `ingest_message()`.
+With a user session `unread_count` can only be set to `0` (mark as read) and `assigned_to` must be an active member of the same workspace or null (trigger `conversations_guard_user_update`).
 
 ### 4.17 `messages`
 
@@ -536,7 +545,7 @@ Unique: (`social_account_id`, `external_conversation_id`). Index: (`workspace_id
 | `error_message` | text | |
 | `platform_created_at` | timestamptz | |
 
-Unique: (`conversation_id`, `external_message_id`). Index: (`conversation_id`, `created_at`).
+Unique: (`conversation_id`, `external_message_id`). Indexes: (`conversation_id`, `created_at`), (`conversation_id`, `platform_created_at desc`, `created_at desc`).
 
 ### 4.18 `automation_workflows`
 
@@ -594,6 +603,10 @@ Unique: (`workflow_id`, `dedupe_key`) — the same event never runs a workflow t
 | `credits_used` | integer | not null default 1 |
 | `status` | text | not null. check in (`succeeded`, `failed`, `blocked`) |
 | `error_message` | text | |
+| `latency_ms` | integer | Wall-clock time of the provider call. Null = not measured |
+| `finish_reason` | text | check in (`stop`, `length`, `other`) |
+| `provider_request_id` | text | The provider's own request id |
+| `repaired` | boolean | not null default false. True when a repair request fixed malformed output |
 
 Append-only. Index: (`workspace_id`, `created_at desc`).
 
@@ -744,6 +757,8 @@ Inserts are done by server code only. No update or delete policy exists; a trigg
 | `error_message` | text | |
 | `received_at` | timestamptz | not null default now() |
 | `processed_at` | timestamptz | |
+| `attempts` | integer | not null default 0. Failed processing attempts |
+| `next_attempt_at` | timestamptz | When a failed event may be retried (back-off 5 min, 30 min, 2 h, 6 h; null after the fifth failure = given up) |
 
 Unique: (`platform`, `dedupe_key`). Index: (`status`, `received_at`). RLS enabled, no policies. Rows older than 30 days are deleted by the cleanup job.
 
@@ -756,7 +771,7 @@ Unique: (`platform`, `dedupe_key`). Index: (`status`, `received_at`). RLS enable
 | `metric` | text | check in (`scheduled_posts`, `ai_credits`, `storage_bytes`, `x_spend_microusd`) |
 | `value` | bigint | not null default 0 |
 
-Primary key: (`workspace_id`, `period_start`, `metric`). Updated only by the function `private.increment_usage(...)`. Members can read their own workspace rows.
+Primary key: (`workspace_id`, `period_start`, `metric`). Updated only by the functions `private.increment_usage(...)` (a negative amount gives back credits or releases storage; the value never goes below zero) and `private.consume_ai_credits(...)`. Members can read their own workspace rows.
 
 ### 4.29 `rate_limit_counters` (supporting, server-only)
 
@@ -991,7 +1006,10 @@ These are `security definer` functions in `public` (callable through `rpc`) that
 | `accept_invitation(token)` | Authenticated user whose email matches | Marks invitation accepted, inserts membership |
 | `set_member_role(member_id, role)` | admins (owner role can only be transferred by the owner) | Changes role, writes `activity_logs` |
 | `create_post_with_variants(workspace_id, payload)` | writers | Inserts the post, its variants and media links in one transaction |
+| `update_post_with_variants(post_id, payload, expected_updated_at)` | publishers; contributors for their own post while `draft` / `pending_approval` | Saves post row, variants and media in one transaction. Same payload as creation. `CONFLICT` / `stale_version` when `expected_updated_at` is not the row's `updated_at`; the accounts of a scheduled post cannot change. Returns the new `updated_at` |
+| `reject_post(post_id, reason)` | publishers | `pending_approval` → `draft`, stores `rejection_reason`, `rejected_by`, `rejected_at` |
 | `dashboard_summary(workspace_id)`, `analytics_timeseries(workspace_id, from, to, account_ids)` | members | Read-only aggregations (`security invoker`, so RLS applies) |
+| `analytics_top_posts(workspace_id, from, to, account_ids, limit)` | members | Ranks every post published in the range by the interactions of its newest snapshot (`security invoker`). Returns `{ published_count, unmeasured_count, posts }`, or null for a non-member |
 | `schedule_post(post_id, scheduled_at, timezone)` | publishers; or system after approval | Validates state and plan limit, sets post and variants to `scheduled`, inserts `scheduled_posts` rows |
 | `reschedule_post(post_id, scheduled_at, timezone)` | publishers | Updates jobs that are still `pending` |
 | `cancel_scheduled_post(post_id)` | publishers | Cancels `pending` / `retry_wait` jobs. A job already `processing` cannot be cancelled |
@@ -1005,6 +1023,10 @@ Worker-only functions live in `private` and are called with the secret key:
 | `private.complete_publish_job(...)`, `private.fail_publish_job(...)` | Close a job and update variant and post status in one transaction |
 | `private.recompute_post_status(post_id)` | Derives `posts.status` from its variants |
 | `private.increment_usage(workspace_id, metric, amount)` | Atomic counter update, returns the new value |
+| `private.consume_ai_credits(workspace_id, amount, limit)` | Locks this month's `ai_credits` counter, checks the limit (null = unlimited) and consumes in one step. Returns `{ allowed, used, limit, remaining }` |
+| `private.ensure_conversation(workspace_id, social_account_id, external_conversation_id, participant_external_id, participant_name, participant_avatar_url)` | Atomic insert-or-get of a conversation; upgrades a synthetic thread id to the real one. Returns `(conversation_id, created)` |
+| `private.ingest_message(workspace_id, conversation_id, external_message_id, direction, message_type, platform_created_at, preview, body, attachments, reply_window_expires_at, sender_type, sent_by)` | Stores a message once and moves `unread_count` / `last_message_*` in the same transaction; the preview never moves backwards. Returns `(message_id, inserted)` |
+| `private.promote_prediction_model(model_id)` | Retires the active model of the same account and type and activates this one, in one transaction |
 | `private.check_rate_limit(key, max_count, window_seconds)` | Returns allowed / not allowed |
 
 Functions in `private` are reached from the server through thin `public` wrappers that are executable **only** by `service_role` (`revoke execute ... from public, anon, authenticated`).
@@ -1030,6 +1052,8 @@ Migrations are plain SQL files in `supabase/migrations/`, created with `supabase
 | 13 | `ai.sql` | `ai_generations`, `ai_reply_suggestions` | 9 |
 | 14 | `automations.sql` | `automation_workflows`, `automation_runs` | 10 |
 | 15 | `analytics_and_predictions.sql` | `analytics_snapshots`, `prediction_models`, `prediction_results` | 11 |
+| 16 | `retention_cleanup.sql` | `run_retention_cleanup()` for the cleanup job | — |
+| 17 | `followups.sql` | Conversation uniqueness per participant, `ensure_conversation`, `ingest_message`, user-update guard for comments and conversations, engagement indexes, sync and webhook retry columns, `promote_prediction_model`, `consume_ai_credits`, provider facts on `ai_generations`, `update_post_with_variants`, `reject_post` and the rejection columns, `analytics_top_posts` | — |
 
 Rules:
 - One purpose per migration. Never edit a migration that has been applied to a shared environment; write a new one.

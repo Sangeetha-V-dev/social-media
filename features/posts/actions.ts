@@ -24,8 +24,6 @@ import {
   assignMediaPositions,
   cleanVariants,
   loadPostRow,
-  syncMedia,
-  syncVariants,
   validateDraft,
   validateStoredPost,
   type PostRow,
@@ -92,6 +90,32 @@ const CREATE_REASONS: Record<string, RpcReasonMessage> = {
   variant_account_duplicate: "Each account can be selected once.",
   media_asset_unknown: "One of the attached files does not exist any more. Remove it and try again.",
   ai_generation_unknown: "The AI result this post was started from is not available any more.",
+};
+
+const STALE_VERSION = "This post was changed somewhere else. Reload the page to see the latest version.";
+const SCHEDULED_ACCOUNTS_LOCKED = "The accounts of a scheduled post cannot be changed. Cancel the schedule first.";
+
+/** Refusals of the database function `update_post_with_variants`, by its `details` reason. */
+const UPDATE_REASONS: Record<string, RpcReasonMessage> = {
+  ...CREATE_REASONS,
+  role_not_allowed: "Your role does not allow editing posts.",
+  post_not_found: NOT_FOUND,
+  not_post_author: "With your role you can edit only the posts you wrote.",
+  post_locked_for_role: "This post has been approved and can no longer be edited with your role.",
+  post_not_editable: "This post is being published or is already published, so it can no longer be edited.",
+  stale_version: STALE_VERSION,
+  scheduled_accounts_locked: SCHEDULED_ACCOUNTS_LOCKED,
+  media_variant_unknown: "A file is attached to an account that is not selected.",
+  media_position_duplicate: "The same file position is used twice. Reload the page and try again.",
+};
+
+/** Refusals of the database function `reject_post`. */
+const REJECT_REASONS: Record<string, RpcReasonMessage> = {
+  role_not_allowed: "Your role does not allow sending posts back.",
+  post_not_found: NOT_FOUND,
+  post_not_pending_approval: "This post is not waiting for approval any more. Reload the page.",
+  reason_required: { message: "Say what should change so the author can fix it", field: "reason" },
+  reason_too_long: { message: "The reason is too long", field: "reason" },
 };
 
 type CleanVariant = ReturnType<typeof cleanVariants>[number];
@@ -173,11 +197,15 @@ export async function createPostAction(input: CreatePostInput): Promise<ActionRe
 }
 
 /**
- * Saves the editor's state over an existing post: base fields, variants and media.
+ * Saves the editor's state over an existing post: base fields, variants and media, in one
+ * transaction (database function `update_post_with_variants`). A save either lands as a
+ * whole or changes nothing.
  *
  * - Allowed while the post is a draft, pending approval, approved or scheduled. Contributors
- *   edit only their own posts, and only while draft or pending approval.
- * - `expectedUpdatedAt` protects against overwriting someone else's change (`CONFLICT`).
+ *   edit only their own posts, and only while draft or pending approval. The function
+ *   enforces the same rules again.
+ * - `expectedUpdatedAt` protects against overwriting someone else's change (`CONFLICT`); the
+ *   function compares it with the row it has locked.
  * - `autosave` marks a background save: same checks, but the audit entry is written only
  *   when the post was not changed in the last five minutes, so a typing session is one entry.
  * - A scheduled post must still pass validation, and its accounts cannot change.
@@ -208,7 +236,7 @@ export async function updatePostAction(input: UpdatePostInput): Promise<ActionRe
     return fail("CONFLICT", "This post is being published or is already published, so it can no longer be edited.");
   }
   if (draft.expectedUpdatedAt && draft.expectedUpdatedAt !== post.updatedAt) {
-    return fail("CONFLICT", "This post was changed somewhere else. Reload the page to see the latest version.");
+    return fail("CONFLICT", STALE_VERSION);
   }
 
   let accounts;
@@ -234,7 +262,7 @@ export async function updatePostAction(input: UpdatePostInput): Promise<ActionRe
     const before = current.map((row) => row.social_account_id).sort().join(",");
     const after = draft.variants.map((variant) => variant.accountId).sort().join(",");
     if (before !== after) {
-      return fail("CONFLICT", "The accounts of a scheduled post cannot be changed. Cancel the schedule first.");
+      return fail("CONFLICT", SCHEDULED_ACCOUNTS_LOCKED);
     }
 
     let validation: PostValidationDto;
@@ -252,31 +280,17 @@ export async function updatePostAction(input: UpdatePostInput): Promise<ActionRe
     }
   }
 
-  // The post row first: its `updated_at` is the version check, done by the database.
-  let update = ctx.supabase
-    .from("posts")
-    .update({
-      title: draft.title,
-      content: draft.content,
-      link_url: draft.linkUrl,
-      campaign_label: draft.campaignLabel,
-    })
-    .eq("id", post.id)
-    .eq("workspace_id", ctx.workspace.id)
-    .is("deleted_at", null);
-  if (draft.expectedUpdatedAt) update = update.eq("updated_at", draft.expectedUpdatedAt);
-
-  const { data: saved, error: updateError } = await update.select("id, status, updated_at").maybeSingle();
-  if (updateError) return internalFailure("Post could not be updated", updateError);
-  if (!saved) {
-    return fail("CONFLICT", "This post was changed somewhere else. Reload the page to see the latest version.");
+  // `post.id` was read above with the workspace of the verified membership. The function
+  // locks the row, checks the version and writes post, variants and media together.
+  const { data: updatedAt, error: updateError } = await ctx.supabase.rpc("update_post_with_variants", {
+    p_post_id: post.id,
+    p_payload: toRpcPayload(draft, cleanVariants(draft.variants, accounts), draft.media),
+    ...(draft.expectedUpdatedAt ? { p_expected_updated_at: draft.expectedUpdatedAt } : {}),
+  });
+  if (updateError) return rpcErrorToResult(updateError, UPDATE_REASONS);
+  if (typeof updatedAt !== "string" || updatedAt.length === 0) {
+    return internalFailure("update_post_with_variants returned no version", {});
   }
-
-  const variants = await syncVariants(ctx, post.id, cleanVariants(draft.variants, accounts));
-  if (variants.error) return internalFailure("Post variants could not be saved", variants.error);
-
-  const media = await syncMedia(ctx, post.id, draft.media, variants.variantIds);
-  if (media.error) return internalFailure("Post media could not be saved", media.error);
 
   const quiet = draft.autosave && Date.now() - new Date(post.updatedAt).getTime() < AUTOSAVE_AUDIT_QUIET_MS;
   if (!quiet) {
@@ -289,7 +303,7 @@ export async function updatePostAction(input: UpdatePostInput): Promise<ActionRe
   }
   if (!draft.autosave) revalidatePost(ctx, post.id);
 
-  return ok({ postId: saved.id, status: post.status, updatedAt: saved.updated_at });
+  return ok({ postId: post.id, status: post.status, updatedAt });
 }
 
 /**
@@ -532,7 +546,11 @@ export async function approvePostAction(input: PostIdInput): Promise<ActionResul
   return ok();
 }
 
-/** Sends a post back to its author as a draft, with the reason. */
+/**
+ * Sends a post back to its author as a draft, with the reason (database function
+ * `reject_post`). The reason is stored on the post until it is submitted again, and is
+ * shown on the post page to the author and to approvers.
+ */
 export async function rejectPostAction(input: RejectPostInput): Promise<ActionResult> {
   const auth = await authorizeAction(workspaceSlugOf(input), "posts.approve");
   if (!auth.ok) return auth;
@@ -551,19 +569,9 @@ export async function rejectPostAction(input: RejectPostInput): Promise<ActionRe
     return fail("CONFLICT", "This post is not waiting for approval. Reload the page to see its current status.");
   }
 
-  const { data: updated, error } = await ctx.supabase
-    .from("posts")
-    .update({ status: "draft" })
-    .eq("id", post.id)
-    .eq("workspace_id", ctx.workspace.id)
-    .eq("status", "pending_approval")
-    .is("deleted_at", null)
-    .select("id")
-    .maybeSingle();
-  if (error) return internalFailure("Post could not be rejected", error);
-  if (!updated) {
-    return fail("CONFLICT", "This post is not waiting for approval any more. Reload the page.");
-  }
+  // `post.id` was read above with the workspace of the verified membership.
+  const { error } = await ctx.supabase.rpc("reject_post", { p_post_id: post.id, p_reason: parsed.data.reason });
+  if (error) return rpcErrorToResult(error, REJECT_REASONS);
 
   if (post.authorId && post.authorId !== ctx.user.id) {
     await notify([post.authorId], {

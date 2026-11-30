@@ -17,8 +17,13 @@ import { parseMetaSignedRequest } from "@/lib/social/meta-shared/webhooks";
  * (HMAC-SHA256, compared in constant time). The answer is the JSON Meta documents:
  * `{ "url": "<where the person can check the status>", "confirmation_code": "<code>" }`.
  *
- * What is deleted: the stored credentials of every account connected with that Meta login.
- * The accounts are marked `disconnected` and their pending posts are cancelled.
+ * What is deleted, for every account connected with that Meta login: the stored credentials
+ * and the data fetched for the account (comments, conversations and messages, analytics
+ * snapshots, stored webhook payloads). The accounts are marked `disconnected` and their
+ * pending posts are cancelled. See `deleteMetaUserData`.
+ *
+ * The confirmation code is given only after the deletion succeeded. The status page
+ * (`/data-deletion?code=…`) shows the code back and never looks anything up by it.
  */
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -70,8 +75,8 @@ export async function POST(request: Request): Promise<Response> {
 
   const confirmationCode = randomBytes(8).toString("hex");
   try {
-    const { accounts } = await deleteMetaUserData({ userId: verified.userId, confirmationCode });
-    logger.info("webhooks.meta.data_deletion.done", { accounts, confirmationCode });
+    const { accounts, deletedRows } = await deleteMetaUserData({ userId: verified.userId, confirmationCode });
+    logger.info("webhooks.meta.data_deletion.done", { accounts, deletedRows, confirmationCode });
   } catch (error) {
     // No confirmation is given for a deletion that did not happen; Meta shows the failure.
     logger.error("webhooks.meta.data_deletion.failed", { confirmationCode, error });
