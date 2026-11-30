@@ -1,0 +1,7 @@
+{
+  "access_token": "FAKE-LI-ACCESS-TOKEN-0002",
+  "expires_in": 5184000,
+  "refresh_token": "FAKE-LI-REFRESH-TOKEN-0001",
+  "refresh_token_expires_in": 31536000,
+  "scope": "openid profile w_member_social"
+}

@@ -1,0 +1,64 @@
+{
+  "kind": "youtube#commentThreadListResponse",
+  "nextPageToken": "FAKE_NEXT_PAGE",
+  "items": [
+    {
+      "id": "Ugfake0000000000000001",
+      "snippet": {
+        "channelId": "UCfake0000000000000000001",
+        "videoId": "fakeVid0001",
+        "canReply": true,
+        "totalReplyCount": 1,
+        "topLevelComment": {
+          "id": "Ugfake0000000000000001",
+          "snippet": {
+            "videoId": "fakeVid0001",
+            "textDisplay": "Nice <b>video</b>",
+            "textOriginal": "Nice video",
+            "authorDisplayName": "@testviewer1",
+            "authorProfileImageUrl": "https://cdn.example.test/fake-viewer-1.jpg",
+            "authorChannelId": {
+              "value": "UCfakeviewer000000000001"
+            },
+            "likeCount": 2,
+            "moderationStatus": "published",
+            "publishedAt": "2026-11-29T12:30:00Z",
+            "updatedAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      },
+      "replies": {
+        "comments": [
+          {
+            "id": "Ugfake0000000000000001.reply0001",
+            "snippet": {
+              "videoId": "fakeVid0001",
+              "textOriginal": "Thanks for watching",
+              "authorDisplayName": "@faketestchannel",
+              "authorChannelId": {
+                "value": "UCfake0000000000000000001"
+              },
+              "parentId": "Ugfake0000000000000001",
+              "publishedAt": "2026-11-29T12:45:00Z"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "Ugfake0000000000000002",
+      "snippet": {
+        "videoId": "fakeVid0001",
+        "topLevelComment": {
+          "id": "Ugfake0000000000000002",
+          "snippet": {
+            "textOriginal": "buy followers now",
+            "authorDisplayName": "@spammer",
+            "moderationStatus": "heldForReview",
+            "publishedAt": "2026-11-28T09:00:00Z"
+          }
+        }
+      }
+    }
+  ]
+}

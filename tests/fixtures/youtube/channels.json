@@ -1,0 +1,26 @@
+{
+  "kind": "youtube#channelListResponse",
+  "etag": "fake-etag",
+  "pageInfo": {
+    "totalResults": 1,
+    "resultsPerPage": 5
+  },
+  "items": [
+    {
+      "kind": "youtube#channel",
+      "etag": "fake-etag",
+      "id": "UCfake0000000000000000001",
+      "snippet": {
+        "title": "Fake Test Channel",
+        "customUrl": "@faketestchannel",
+        "thumbnails": {
+          "default": {
+            "url": "https://cdn.example.test/fake-yt-1.jpg",
+            "width": 88,
+            "height": 88
+          }
+        }
+      }
+    }
+  ]
+}

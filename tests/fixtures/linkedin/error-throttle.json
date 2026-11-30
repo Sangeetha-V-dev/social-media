@@ -1,0 +1,5 @@
+{
+  "message": "Resource level throttle limit for calls to this resource is reached.",
+  "serviceErrorCode": 101,
+  "status": 429
+}

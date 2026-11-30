@@ -20,6 +20,12 @@ export default function LandingPage() {
             <p className="mt-4 text-base text-muted">{siteConfig.description}</p>
             <div className="mt-8 flex flex-wrap gap-3">
               <Link
+                href="/register"
+                className="inline-flex h-10 items-center rounded-control bg-primary px-4 text-sm font-medium text-primary-fg hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              >
+                Create a workspace
+              </Link>
+              <Link
                 href="/features"
                 className="inline-flex h-10 items-center rounded-control border border-border bg-surface px-4 text-sm font-medium hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >

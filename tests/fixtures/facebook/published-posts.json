@@ -1,0 +1,15 @@
+{
+  "data": [
+    {
+      "id": "100000000000001_200000000000001",
+      "message": "Hello from a test",
+      "created_time": "2026-11-29T12:00:05+0000",
+      "permalink_url": "https://www.facebook.com/100000000000001/posts/200000000000001"
+    },
+    {
+      "id": "100000000000001_200000000000000",
+      "message": "An older post",
+      "created_time": "2026-11-20T08:00:00+0000"
+    }
+  ]
+}

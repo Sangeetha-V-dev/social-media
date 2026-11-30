@@ -1,0 +1,50 @@
+{
+  "object": "page",
+  "entry": [
+    {
+      "id": "100000000000001",
+      "time": 1795953600000,
+      "messaging": [
+        {
+          "sender": {
+            "id": "600000000000001"
+          },
+          "recipient": {
+            "id": "100000000000001"
+          },
+          "timestamp": 1795953600000,
+          "message": {
+            "mid": "m_fake_mid_0001",
+            "text": "Hello!"
+          }
+        },
+        {
+          "sender": {
+            "id": "100000000000001"
+          },
+          "recipient": {
+            "id": "600000000000001"
+          },
+          "timestamp": 1795953660000,
+          "message": {
+            "mid": "m_fake_mid_0002",
+            "text": "Hi, how can we help?",
+            "is_echo": true
+          }
+        },
+        {
+          "sender": {
+            "id": "600000000000001"
+          },
+          "recipient": {
+            "id": "100000000000001"
+          },
+          "timestamp": 1795953700000,
+          "read": {
+            "watermark": 1795953660000
+          }
+        }
+      ]
+    }
+  ]
+}

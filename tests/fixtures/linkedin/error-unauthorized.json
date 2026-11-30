@@ -1,0 +1,5 @@
+{
+  "message": "The token used in the request has been revoked by the user",
+  "serviceErrorCode": 65601,
+  "status": 401
+}

@@ -31,6 +31,15 @@ export default function MarketingLayout({ children }: LayoutProps<"/">) {
             <Link href="/pricing" className={linkClass}>
               Pricing
             </Link>
+            <Link href="/login" className={linkClass}>
+              Sign in
+            </Link>
+            <Link
+              href="/register"
+              className="ml-1 inline-flex h-9 items-center rounded-control bg-primary px-3 text-sm font-medium text-primary-fg hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              Get started
+            </Link>
           </nav>
         </div>
       </header>

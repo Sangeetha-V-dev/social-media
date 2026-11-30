@@ -1,0 +1,17 @@
+{
+  "elements": [
+    {
+      "organizationalEntity": "urn:li:organization:1000001",
+      "share": "urn:li:share:7000000000000000001",
+      "totalShareStatistics": {
+        "uniqueImpressionsCount": 60,
+        "shareCount": 2,
+        "engagement": 0.1,
+        "clickCount": 4,
+        "likeCount": 11,
+        "impressionCount": 130,
+        "commentCount": 3
+      }
+    }
+  ]
+}

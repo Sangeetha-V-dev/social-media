@@ -5,10 +5,10 @@ import "./globals.css";
 // Replaces the root layout when it fails, so it renders its own <html> and <body>.
 export default function GlobalError({
   error,
-  reset,
+  retry,
 }: {
   error: Error & { digest?: string };
-  reset: () => void;
+  retry: () => void;
 }) {
   return (
     <html lang="en">
@@ -24,7 +24,7 @@ export default function GlobalError({
           ) : null}
           <button
             type="button"
-            onClick={reset}
+            onClick={() => retry()}
             className="mt-6 inline-flex h-9 cursor-pointer items-center rounded-control bg-primary px-3 text-sm font-medium text-primary-fg hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             Try again

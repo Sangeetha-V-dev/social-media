@@ -75,6 +75,12 @@ const UI_PAIRS: Array<[fg: string, bg: string]> = [
   ["border-strong", "bg"],
   ["ring", "surface"],
   ["ring", "bg"],
+  ["chart-1", "surface"],
+  ["chart-2", "surface"],
+  ["chart-3", "surface"],
+  ["chart-4", "surface"],
+  ["chart-5", "surface"],
+  ["chart-6", "surface"],
 ];
 
 const css = readFileSync(join(process.cwd(), "app", "globals.css"), "utf8");

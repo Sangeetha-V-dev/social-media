@@ -2,10 +2,10 @@
 
 export default function RootError({
   error,
-  reset,
+  retry,
 }: {
   error: Error & { digest?: string };
-  reset: () => void;
+  retry: () => void;
 }) {
   return (
     <main id="main-content" className="flex flex-1 items-center justify-center px-4 py-24">
@@ -20,7 +20,7 @@ export default function RootError({
         ) : null}
         <button
           type="button"
-          onClick={reset}
+          onClick={() => retry()}
           className="mt-6 inline-flex h-9 cursor-pointer items-center rounded-control bg-primary px-3 text-sm font-medium text-primary-fg hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           Try again

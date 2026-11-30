@@ -1,0 +1,12 @@
+{
+  "data": [
+    {
+      "user_id": "17840000000000001",
+      "username": "fake_bakery_test",
+      "name": "Fake Bakery",
+      "account_type": "Business",
+      "profile_picture_url": "https://cdn.example.test/fake-ig-1.jpg",
+      "id": "9000000000000001"
+    }
+  ]
+}

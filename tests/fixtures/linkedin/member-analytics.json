@@ -1,0 +1,16 @@
+{
+  "elements": [
+    {
+      "count": 321,
+      "metricType": "IMPRESSION",
+      "targetEntity": {
+        "share": "urn:li:share:7000000000000000001"
+      }
+    }
+  ],
+  "paging": {
+    "count": 10,
+    "start": 0,
+    "links": []
+  }
+}

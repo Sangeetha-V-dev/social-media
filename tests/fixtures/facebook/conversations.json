@@ -1,0 +1,32 @@
+{
+  "data": [
+    {
+      "id": "t_fake_conversation_0001",
+      "updated_time": "2026-11-29T11:00:00+0000",
+      "participants": {
+        "data": [
+          {
+            "id": "600000000000001",
+            "name": "Test Person One"
+          },
+          {
+            "id": "100000000000001",
+            "name": "Fake Bakery (test page)"
+          }
+        ]
+      },
+      "messages": {
+        "data": [
+          {
+            "id": "m_fake_message_0002",
+            "created_time": "2026-11-29T11:00:00+0000"
+          },
+          {
+            "id": "m_fake_message_0001",
+            "created_time": "2026-11-28T09:00:00+0000"
+          }
+        ]
+      }
+    }
+  ]
+}
