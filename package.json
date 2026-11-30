@@ -16,7 +16,7 @@
     "check": "npm run lint && npm run typecheck && npm run test && npm run build",
     "db:reset": "supabase db reset",
     "db:types": "supabase gen types typescript --local --schema public > types/database.types.ts",
-    "env:local": "node tests/helpers/local-supabase-env.mjs"
+    "env:local": "node tests/helpers/write-local-env.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",

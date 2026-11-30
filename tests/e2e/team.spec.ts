@@ -200,7 +200,7 @@ test("a viewer sees the team without any management control", async ({ browser, 
     await expect(memberRow(page, "Vera Viewer")).toContainText("You");
 
     await expect(page.getByRole("button", { name: "Invite member" })).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: "Pending invitations" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Pending invitations", exact: true })).toHaveCount(0);
     // No role selector, no row menu, and no email addresses for a viewer.
     await expect(membersTable(page).getByRole("combobox")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Actions for/ })).toHaveCount(0);
@@ -259,7 +259,7 @@ test("invite, accept with the invited account, appear in the members, then be re
     // The owner sees the new member and the invitation is no longer pending.
     await owner.page.reload();
     await expect(memberRow(owner.page, invitee.email)).toContainText(invitee.name);
-    await expect(owner.page.getByRole("heading", { name: "Pending invitations" })).toBeVisible();
+    await expect(owner.page.getByRole("heading", { name: "Pending invitations", exact: true })).toBeVisible();
     await expect(pendingRow(owner.page, invitee.email)).toHaveCount(0);
 
     // The link works once.
@@ -408,7 +408,7 @@ test("a role change takes effect on the next request, without signing in again",
     // Same session, next request: the member is an admin now.
     await member.page.reload();
     await expect(member.page.getByRole("button", { name: "Invite member" })).toBeVisible();
-    await expect(member.page.getByRole("heading", { name: "Pending invitations" })).toBeVisible();
+    await expect(member.page.getByRole("heading", { name: "Pending invitations", exact: true })).toBeVisible();
     // An admin never gets controls on the owner's row or on their own.
     await expect(member.page.getByRole("combobox", { name: "Role of Olivia Owner" })).toHaveCount(0);
     await expect(member.page.getByRole("combobox", { name: `Role of ${subject.name}` })).toHaveCount(0);

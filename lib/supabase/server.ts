@@ -2,6 +2,7 @@ import "server-only";
 
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
+import { connection } from "next/server";
 
 import { clientEnv } from "@/config/env.client";
 import type { Database } from "@/types/database.types";
@@ -12,6 +13,10 @@ import type { Database } from "@/types/database.types";
  */
 export async function createClient() {
   const cookieStore = await cookies();
+  // Session reads use the clock and the network, which Next.js does not allow
+  // while it prerenders a prefetch (cookies are available there, the rest is not).
+  // connection() defers everything below to the real request.
+  await connection();
 
   return createServerClient<Database>(
     clientEnv.NEXT_PUBLIC_SUPABASE_URL,
