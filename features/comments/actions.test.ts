@@ -498,6 +498,20 @@ describe("deleteCommentAction", () => {
   });
 });
 
+describe("triage rate limit", () => {
+  it("stops assigning and status changes, with their own rule, before any write", async () => {
+    const supabase = signIn("editor", {});
+    mocks.rateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 20 });
+
+    for (const result of [await assignCommentAction(assign), await setCommentStatusAction({ ...status, status: "read" })]) {
+      expect(result).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", retryAfterSeconds: 20 } });
+    }
+    expect(mocks.rateLimit).toHaveBeenCalledWith("engagementTriage", TEST_IDS.user);
+    expect(mocks.rateLimit).not.toHaveBeenCalledWith("engagementReply", expect.anything());
+    expect(supabase.from).not.toHaveBeenCalled();
+  });
+});
+
 describe("assignCommentAction", () => {
   it("assigns to an active member who can reply, inside the workspace, and notifies them", async () => {
     const supabase = signIn("editor", {

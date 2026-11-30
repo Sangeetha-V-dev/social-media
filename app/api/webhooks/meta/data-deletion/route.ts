@@ -5,6 +5,7 @@ import { metaDataDeletionSchema } from "@/features/accounts/schemas";
 import { deleteMetaUserData } from "@/features/accounts/worker";
 import { routes } from "@/lib/constants/routes";
 import { logger } from "@/lib/logger";
+import { declaredBodyTooLarge } from "@/lib/security/body-size";
 import { parseMetaSignedRequest } from "@/lib/social/meta-shared/webhooks";
 
 /**
@@ -46,8 +47,15 @@ async function readSignedRequest(rawBody: string, contentType: string): Promise<
 }
 
 export async function POST(request: Request): Promise<Response> {
+  // Refused before the body is read when the sender declares more than the form can be.
+  if (declaredBodyTooLarge(request.headers, MAX_BODY_BYTES)) {
+    return Response.json({ error: "payload_too_large" }, { status: 413 });
+  }
+
+  // Backstop for a missing or wrong header. Bytes, not characters: the limit is in bytes
+  // and a character can take up to four of them.
   const rawBody = await request.text();
-  if (rawBody.length > MAX_BODY_BYTES) {
+  if (Buffer.byteLength(rawBody, "utf8") > MAX_BODY_BYTES) {
     return Response.json({ error: "payload_too_large" }, { status: 413 });
   }
 

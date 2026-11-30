@@ -30,11 +30,13 @@ import {
 } from "./post-store";
 import { fetchPost, fetchPublishTargets } from "./queries";
 import {
+  approvePostSchema,
   createPostSchema,
   postIdSchema,
   rejectPostSchema,
   updatePostSchema,
   validatePostSchema,
+  type ApprovePostInput,
   type CreatePostInput,
   type PostIdInput,
   type RejectPostInput,
@@ -52,6 +54,11 @@ import { platformsWithErrors } from "./validation";
  * combines the id with the workspace id of the verified membership. The database enforces
  * the same rules again (Row Level Security and the status guard), so a mistake here is
  * refused there.
+ *
+ * Approving and rejecting go through the database functions `approve_post` and `reject_post`:
+ * they check the role and the version the reviewer saw, and write the audit entry in the same
+ * transaction. A table update cannot set `approved`. Those two entries are therefore not
+ * written here again (and carry no IP address or user agent: the database does not know them).
  *
  * Scheduling and publishing are a later phase (`features/scheduler`).
  */
@@ -109,11 +116,23 @@ const UPDATE_REASONS: Record<string, RpcReasonMessage> = {
   media_position_duplicate: "The same file position is used twice. Reload the page and try again.",
 };
 
+const REVIEW_STALE =
+  "This post was changed after you opened it. Reload the page, review the new version and decide again.";
+
+/** Refusals of the database function `approve_post`. */
+const APPROVE_REASONS: Record<string, RpcReasonMessage> = {
+  role_not_allowed: "Your role does not allow approving posts.",
+  post_not_found: NOT_FOUND,
+  post_not_pending_approval: "This post is not waiting for approval any more. Reload the page.",
+  stale_version: REVIEW_STALE,
+};
+
 /** Refusals of the database function `reject_post`. */
 const REJECT_REASONS: Record<string, RpcReasonMessage> = {
   role_not_allowed: "Your role does not allow sending posts back.",
   post_not_found: NOT_FOUND,
   post_not_pending_approval: "This post is not waiting for approval any more. Reload the page.",
+  stale_version: REVIEW_STALE,
   reason_required: { message: "Say what should change so the author can fix it", field: "reason" },
   reason_too_long: { message: "The reason is too long", field: "reason" },
 };
@@ -495,8 +514,12 @@ export async function submitForApprovalAction(input: PostIdInput): Promise<Actio
   return ok();
 }
 
-/** Approves a post that is waiting for approval and tells its author. */
-export async function approvePostAction(input: PostIdInput): Promise<ActionResult> {
+/**
+ * Approves a post that is waiting for approval and tells its author (database function
+ * `approve_post`). `expectedUpdatedAt` is the version the reviewer saw: a post that changed
+ * since then is not approved (`CONFLICT`).
+ */
+export async function approvePostAction(input: ApprovePostInput): Promise<ActionResult> {
   const auth = await authorizeAction(workspaceSlugOf(input), "posts.approve");
   if (!auth.ok) return auth;
   const { ctx } = auth;
@@ -504,7 +527,7 @@ export async function approvePostAction(input: PostIdInput): Promise<ActionResul
   const limited = await checkWriteRate<void>(ctx);
   if (limited) return limited;
 
-  const parsed = postIdSchema.safeParse(input);
+  const parsed = approvePostSchema.safeParse(input);
   if (!parsed.success) return validationFailure(parsed.error);
 
   const { post, error: findError } = await loadPostRow(ctx, parsed.data.postId);
@@ -514,20 +537,13 @@ export async function approvePostAction(input: PostIdInput): Promise<ActionResul
     return fail("CONFLICT", "This post is not waiting for approval. Reload the page to see its current status.");
   }
 
-  // `approved_by` and `approved_at` are set by the database status guard.
-  const { data: updated, error } = await ctx.supabase
-    .from("posts")
-    .update({ status: "approved" })
-    .eq("id", post.id)
-    .eq("workspace_id", ctx.workspace.id)
-    .eq("status", "pending_approval")
-    .is("deleted_at", null)
-    .select("id")
-    .maybeSingle();
-  if (error) return internalFailure("Post could not be approved", error);
-  if (!updated) {
-    return fail("CONFLICT", "This post is not waiting for approval any more. Reload the page.");
-  }
+  // `post.id` was read above with the workspace of the verified membership. The function
+  // locks the row, compares the version, sets who approved and when, and writes the audit entry.
+  const { error } = await ctx.supabase.rpc("approve_post", {
+    p_post_id: post.id,
+    p_expected_updated_at: parsed.data.expectedUpdatedAt,
+  });
+  if (error) return rpcErrorToResult(error, APPROVE_REASONS);
 
   if (post.authorId && post.authorId !== ctx.user.id) {
     await notify([post.authorId], {
@@ -541,7 +557,6 @@ export async function approvePostAction(input: PostIdInput): Promise<ActionResul
     });
   }
 
-  await logActivity(ctx, "post.approved", { type: "post", id: post.id }, { title: post.title, author_id: post.authorId });
   revalidatePost(ctx, post.id);
   return ok();
 }
@@ -570,7 +585,11 @@ export async function rejectPostAction(input: RejectPostInput): Promise<ActionRe
   }
 
   // `post.id` was read above with the workspace of the verified membership.
-  const { error } = await ctx.supabase.rpc("reject_post", { p_post_id: post.id, p_reason: parsed.data.reason });
+  const { error } = await ctx.supabase.rpc("reject_post", {
+    p_post_id: post.id,
+    p_reason: parsed.data.reason,
+    p_expected_updated_at: parsed.data.expectedUpdatedAt,
+  });
   if (error) return rpcErrorToResult(error, REJECT_REASONS);
 
   if (post.authorId && post.authorId !== ctx.user.id) {
@@ -586,12 +605,6 @@ export async function rejectPostAction(input: RejectPostInput): Promise<ActionRe
     });
   }
 
-  await logActivity(
-    ctx,
-    "post.rejected",
-    { type: "post", id: post.id },
-    { title: post.title, author_id: post.authorId, reason: parsed.data.reason },
-  );
   revalidatePost(ctx, post.id);
   return ok();
 }

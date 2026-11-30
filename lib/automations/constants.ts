@@ -17,6 +17,13 @@ export const AUTOMATION_LIMITS = {
   approvalBatchSize: 50,
   /** A run still `running` after this long was interrupted and is closed as failed. */
   staleRunMinutes: 15,
+  /**
+   * A run whose workflow has a sentiment condition waits this long (from the event) for the
+   * comment to be classified. After that it is skipped as "not known yet".
+   */
+  sentimentWaitMinutes: 15,
+  /** A waiting run is looked at again after this long (the worker runs every minute). */
+  sentimentRecheckSeconds: 60,
   /** A schedule slot is enqueued only this long after its time (missed slots are not replayed). */
   scheduleGraceMinutes: 30,
   /** Upper bound of the per-day auto-send cap, the same as `enable_workflow_auto_send`. */

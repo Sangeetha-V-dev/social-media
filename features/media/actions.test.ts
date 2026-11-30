@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   getLimitUsage: vi.fn(),
   adjustStorageUsage: vi.fn(),
   removeStoredObject: vi.fn(),
+  finalizeUpload: vi.fn(),
+  markUploadFailed: vi.fn(),
   revalidatePath: vi.fn(),
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
@@ -29,6 +31,8 @@ vi.mock("@/lib/logger", () => ({ logger: mocks.logger }));
 vi.mock("./worker", () => ({
   adjustStorageUsage: mocks.adjustStorageUsage,
   removeStoredObject: mocks.removeStoredObject,
+  finalizeUpload: mocks.finalizeUpload,
+  markUploadFailed: mocks.markUploadFailed,
 }));
 
 import {
@@ -123,6 +127,8 @@ beforeEach(() => {
   mocks.assertWithinLimit.mockResolvedValue({ ok: true, metric: "storage_bytes", limit: null, used: 0, planName: "Pro" });
   mocks.adjustStorageUsage.mockResolvedValue(true);
   mocks.removeStoredObject.mockResolvedValue(true);
+  mocks.finalizeUpload.mockResolvedValue({ status: "not_uploading" });
+  mocks.markUploadFailed.mockResolvedValue(true);
 });
 
 describe("createUploadAction", () => {
@@ -260,13 +266,14 @@ describe("completeUploadAction", () => {
 
   it("stores the size and type that Storage reports, not what the browser claimed", async () => {
     const supabase = fakeSupabase({
-      media_assets: [
-        { data: assetRow({ size_bytes: 10, mime_type: "image/jpeg" }) },
-        { data: assetRow({ size_bytes: 2048, mime_type: "image/png", status: "ready", width: 800, height: 600 }) },
-      ],
+      media_assets: [{ data: assetRow({ size_bytes: 10, mime_type: "image/jpeg" }) }],
     });
     const storage = withStorage(supabase, {
       info: vi.fn(async () => ({ data: { size: 2048, contentType: "image/png" }, error: null })),
+    });
+    mocks.finalizeUpload.mockResolvedValue({
+      status: "finalized",
+      row: assetRow({ size_bytes: 2048, mime_type: "image/png", status: "ready", width: 800, height: 600 }),
     });
     actAs("contributor", supabase);
 
@@ -274,17 +281,17 @@ describe("completeUploadAction", () => {
     expect(result).toMatchObject({ ok: true, data: { id: ASSET, status: "ready", sizeBytes: 2048, mimeType: "image/png" } });
 
     expect(storage.info).toHaveBeenCalledWith(PATH);
-    const update = supabase.queriesFor("media_assets")[1];
-    expect(update?.argsOf("update")?.[0]).toMatchObject({
-      size_bytes: 2048,
-      mime_type: "image/png",
+    // The row is finalised by the worker (secret key), with the workspace of the membership:
+    // a user session has no update grant on status, size, type or kind.
+    expect(mocks.finalizeUpload).toHaveBeenCalledWith(TEST_IDS.workspace, ASSET, {
+      sizeBytes: 2048,
+      mimeType: "image/png",
       kind: "image",
       width: 800,
       height: 600,
-      status: "ready",
+      durationMs: null,
     });
-    expect(update?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
-    expect(update?.has("eq", "status", "uploading")).toBe(true);
+    expect(supabase.queriesFor("media_assets").some((query) => query.argsOf("update") !== undefined)).toBe(false);
     expect(mocks.assertWithinLimit).toHaveBeenCalledWith(expect.anything(), "storage_bytes", 2048);
     expect(mocks.adjustStorageUsage).toHaveBeenCalledWith(TEST_IDS.workspace, 2048);
     expect(mocks.logActivity).toHaveBeenCalledWith(
@@ -304,7 +311,8 @@ describe("completeUploadAction", () => {
 
     expect(await completeUploadAction(input)).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
     expect(mocks.removeStoredObject).toHaveBeenCalledWith(TEST_IDS.workspace, PATH);
-    expect(supabase.queriesFor("media_assets")[1]?.argsOf("update")?.[0]).toEqual({ status: "failed" });
+    expect(mocks.markUploadFailed).toHaveBeenCalledWith(TEST_IDS.workspace, ASSET);
+    expect(mocks.finalizeUpload).not.toHaveBeenCalled();
     expect(mocks.adjustStorageUsage).not.toHaveBeenCalled();
     expect(mocks.logActivity).not.toHaveBeenCalled();
   });
@@ -317,6 +325,29 @@ describe("completeUploadAction", () => {
 
     expect(await completeUploadAction(input)).toMatchObject({ ok: false, error: { code: "LIMIT_REACHED" } });
     expect(mocks.removeStoredObject).toHaveBeenCalledWith(TEST_IDS.workspace, PATH);
+    expect(mocks.adjustStorageUsage).not.toHaveBeenCalled();
+  });
+
+  it("does not count the size twice when another request finished the upload first", async () => {
+    const supabase = fakeSupabase({
+      media_assets: [{ data: assetRow() }, { data: assetRow({ status: "ready", size_bytes: 2048 }) }],
+    });
+    withStorage(supabase);
+    mocks.finalizeUpload.mockResolvedValue({ status: "not_uploading" });
+    actAs("editor", supabase);
+
+    expect(await completeUploadAction(input)).toMatchObject({ ok: true, data: { id: ASSET, status: "ready" } });
+    expect(mocks.adjustStorageUsage).not.toHaveBeenCalled();
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it("answers INTERNAL without counting anything when the row cannot be finalised", async () => {
+    const supabase = fakeSupabase({ media_assets: [{ data: assetRow() }] });
+    withStorage(supabase);
+    mocks.finalizeUpload.mockResolvedValue({ status: "error", code: "XX000" });
+    actAs("editor", supabase);
+
+    expect(await completeUploadAction(input)).toMatchObject({ ok: false, error: { code: "INTERNAL" } });
     expect(mocks.adjustStorageUsage).not.toHaveBeenCalled();
   });
 

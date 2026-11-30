@@ -533,14 +533,17 @@ select is(tests.exec_as('a_contributor', $$update public.posts set status = 'dra
 select is((select rejection_reason from public.posts where id = tests.id('a_post_contributor')), null,
   'posts: withdrawing is not a rejection');
 
--- A rejected draft that a publisher approves or the server schedules directly loses the reason too.
+-- A rejected draft that is submitted and approved again, or scheduled, loses the reason too.
 update public.posts set status = 'pending_approval' where id = tests.id('a_post_contributor');
 select is(tests.exec_as('a_owner', $$select public.reject_post(tests.id('a_post_contributor'), 'Second round')$$), 'rows:1',
   'reject_post: the owner rejects');
 select is((select rejected_by from public.posts where id = tests.id('a_post_contributor')), tests.id('a_owner'),
   'reject_post: records the owner');
-select is(tests.exec_as('a_editor', $$update public.posts set status = 'approved' where id = tests.id('a_post_contributor')$$),
-  'rows:1', 'posts: a publisher approves the draft directly');
+select is(tests.run_as_msg('a_editor', $$update public.posts set status = 'approved' where id = tests.id('a_post_contributor')$$),
+  'error:FORBIDDEN:post_status_transition', 'posts: a publisher cannot approve a draft with a table update');
+update public.posts set status = 'pending_approval' where id = tests.id('a_post_contributor');
+select is(tests.exec_as('a_editor', $$select public.approve_post(tests.id('a_post_contributor'))$$),
+  'rows:1', 'posts: a publisher approves the post submitted again');
 select is(
   (select row(status, rejection_reason, rejected_by, rejected_at, approved_by)::text from public.posts where id = tests.id('a_post_contributor')),
   row('approved', null::text, null::uuid, null::timestamptz, tests.id('a_editor'))::text,

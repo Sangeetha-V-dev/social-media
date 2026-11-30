@@ -135,7 +135,9 @@ const baseSchema = z.object({
 
   // Scheduled jobs
   CRON_SECRET: z.string().min(32, "Must be at least 32 characters").optional(),
-  CRON_SECRET_PREVIOUS: optionalString,
+  // The previous secret is accepted exactly like the current one while it is set, so it
+  // must be as strong.
+  CRON_SECRET_PREVIOUS: z.string().min(32, "Must be at least 32 characters").optional(),
   PUBLISH_BATCH_SIZE: positiveInt(1, 100, PUBLISH_DEFAULTS.batchSize),
   PUBLISH_TIME_BUDGET_SECONDS: positiveInt(
     10,

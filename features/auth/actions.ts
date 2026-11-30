@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 
 import { clientEnv } from "@/config/env.client";
+import { logActivity } from "@/lib/audit/log";
 import { routes } from "@/lib/constants/routes";
 import { getSession } from "@/lib/dal/session";
 import { logger } from "@/lib/logger";
@@ -272,6 +273,13 @@ export async function updatePasswordAction(
   if (signOutError) logAuthError("auth.sign_out_others_failed", signOutError);
 
   logger.info("auth.password_updated", { userId: session.id });
+  // Account-level entry, like the one of the settings page: it belongs to no workspace.
+  await logActivity(
+    { workspaceId: null, actorId: session.id, actorType: "user" },
+    "auth.password_changed",
+    { type: "profile", id: session.id },
+    { via: "reset_link", other_sessions_ended: !signOutError },
+  );
   redirect(routes.workspaces());
 }
 

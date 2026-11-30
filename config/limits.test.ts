@@ -15,19 +15,29 @@ describe("rate limits (docs/SECURITY_ARCHITECTURE.md section 10)", () => {
     ["postWrite", 60, 60, "user"],
     ["oauthConnectStart", 10, 3600, "user"],
     ["teamInvitation", 20, 3600, "workspace"],
+    ["teamInvitationByUser", 30, 3600, "user"],
+    ["invitationAccept", 10, 600, "user"],
+    ["workspaceCreate", 5, 3600, "user"],
+    ["passwordChange", 5, 900, "user"],
+    ["accountSelection", 20, 3600, "user"],
     ["engagementReply", 30, 60, "user"],
+    ["engagementTriage", 120, 60, "user"],
+    ["automationWrite", 30, 60, "user"],
+    ["predictDraft", 30, 60, "user"],
     ["dataExport", 5, 3600, "user"],
   ] as const)("%s: %d per %d seconds per %s", (name, max, windowSeconds, scope) => {
     expect(RATE_LIMITS[name]).toEqual({ max, windowSeconds, scope });
   });
 
-  it("has exactly the six documented limits", () => {
-    expect(Object.keys(RATE_LIMITS)).toHaveLength(6);
+  it("has exactly the fourteen documented limits", () => {
+    expect(Object.keys(RATE_LIMITS)).toHaveLength(14);
   });
 
   it("builds counter keys", () => {
     expect(rateLimitKey("postWrite", "user-1")).toBe("postWrite:user:user-1");
     expect(rateLimitKey("teamInvitation", "ws-1")).toBe("teamInvitation:workspace:ws-1");
+    expect(rateLimitKey("teamInvitationByUser", "user-1")).toBe("teamInvitationByUser:user:user-1");
+    expect(rateLimitKey("predictDraft", "user-1")).toBe("predictDraft:user:user-1");
   });
 });
 

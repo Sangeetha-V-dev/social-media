@@ -59,6 +59,7 @@ function fakeDeps(overrides: Partial<ExecutorDeps> = {}) {
     draftReply: vi.fn<ExecutorDeps["draftReply"]>(async () => ({ status: "drafted", text: "Sorry about that!", generationId: "99999999-0000-4000-8000-000000000001" })),
     createSuggestion: vi.fn<ExecutorDeps["createSuggestion"]>(async () => ({ id: SUGGESTION })),
     reserveAutoSend: vi.fn<ExecutorDeps["reserveAutoSend"]>(async () => true),
+    releaseAutoSend: vi.fn<ExecutorDeps["releaseAutoSend"]>(async () => true),
     sendCommentReply: vi.fn<ExecutorDeps["sendCommentReply"]>(async () => ({ externalId: "ext-reply-1" })),
     sendMessage: vi.fn<ExecutorDeps["sendMessage"]>(async () => ({ externalId: "ext-msg-1" })),
     createDraftPost: vi.fn<ExecutorDeps["createDraftPost"]>(async () => ({ postId: "ffffffff-0000-4000-8000-000000000001" })),
@@ -298,12 +299,62 @@ describe("outbound actions", () => {
     expectNothingSent(deps);
   });
 
-  it("reports a platform error as a failed step", async () => {
-    const error = Object.assign(new Error("The comment was deleted."), { name: "SocialApiError" });
+  it("reports a platform error as a failed step and gives the slot of the daily cap back", async () => {
+    const error = Object.assign(new Error("The comment was deleted."), { name: "SocialApiError", category: "validation" });
     const deps = fakeDeps({ sendCommentReply: vi.fn(async () => { throw error; }) });
     const step = await executeAction(template, 0, context({ autoSend: optIn }), deps);
     expect(step).toMatchObject({ status: "failed", message: "Instagram did not accept the reply: The comment was deleted." });
     expect(step.autoSent).toBeUndefined();
+    // The platform refused it: nothing was sent, so it does not use up the cap.
+    expect(deps.releaseAutoSend).toHaveBeenCalledTimes(1);
+    expect(deps.releaseAutoSend).toHaveBeenCalledWith("22222222-0000-4000-8000-000000000001");
+  });
+
+  it.each(["auth", "rate_limit", "validation", "quota", "media"])("gives the slot back when the platform refused with %s", async (category) => {
+    const error = Object.assign(new Error("Refused."), { name: "SocialApiError", category });
+    const deps = fakeDeps({ sendMessage: vi.fn(async () => { throw error; }) });
+    const step = await executeAction({ type: "send_message", text: "Hi" }, 0, context({ trigger: "message_received", target: conversation(hoursAgo(1)), autoSend: optIn }), deps);
+    expect(step.status).toBe("failed");
+    expect(deps.releaseAutoSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives the slot back when the step failed before the platform was called", async () => {
+    const error = Object.assign(new Error("Automation store failed: adapter.reply_not_supported"), { name: "AutomationStoreError" });
+    const deps = fakeDeps({ sendCommentReply: vi.fn(async () => { throw error; }) });
+    await executeAction(template, 0, context({ autoSend: optIn }), deps);
+    expect(deps.releaseAutoSend).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["a timeout", Object.assign(new Error("No answer."), { name: "SocialApiError", category: "network" })],
+    ["a platform error (5xx)", Object.assign(new Error("Bad gateway."), { name: "SocialApiError", category: "platform" })],
+    ["an unknown outcome", Object.assign(new Error("?"), { name: "SocialApiError", category: "unknown" })],
+    ["an unexpected error", new TypeError("boom")],
+  ])("keeps the slot after %s, because the reply may be out, and says so", async (_label, error) => {
+    const deps = fakeDeps({ sendCommentReply: vi.fn(async () => { throw error; }) });
+    const step = await executeAction(template, 0, context({ autoSend: optIn }), deps);
+    expect(step.status).toBe("failed");
+    expect(step.message).toContain("It still counts towards today's auto-send limit, because it is not certain that nothing was sent.");
+    expect(deps.releaseAutoSend).not.toHaveBeenCalled();
+  });
+
+  it("says so when the slot could not be given back", async () => {
+    const error = Object.assign(new Error("The comment was deleted."), { name: "SocialApiError", category: "validation" });
+    const deps = fakeDeps({
+      sendCommentReply: vi.fn(async () => { throw error; }),
+      releaseAutoSend: vi.fn(async () => false),
+    });
+    const step = await executeAction(template, 0, context({ autoSend: optIn }), deps);
+    expect(step).toMatchObject({
+      status: "failed",
+      message: "Instagram did not accept the reply: The comment was deleted. It still counts towards today's auto-send limit: the slot could not be given back.",
+    });
+  });
+
+  it("does not touch the cap when the reply was sent", async () => {
+    const deps = fakeDeps();
+    await executeAction(template, 0, context({ autoSend: optIn }), deps);
+    expect(deps.releaseAutoSend).not.toHaveBeenCalled();
   });
 
   it.each([

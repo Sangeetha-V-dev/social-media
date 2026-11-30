@@ -16,12 +16,24 @@ export type RejectPostDialogProps = {
   onClose: () => void;
   workspaceSlug: string;
   postId: string;
+  /**
+   * `updatedAt` of the version the reviewer is looking at, read when "Send back" is pressed.
+   * A post that changed since then is not sent back.
+   */
+  getExpectedUpdatedAt: () => string | undefined;
   /** Called after the post went back to draft. */
   onRejected: () => void;
 };
 
 /** Asks for the reason and sends the post back to its author as a draft. */
-export function RejectPostDialog({ open, onClose, workspaceSlug, postId, onRejected }: RejectPostDialogProps) {
+export function RejectPostDialog({
+  open,
+  onClose,
+  workspaceSlug,
+  postId,
+  getExpectedUpdatedAt,
+  onRejected,
+}: RejectPostDialogProps) {
   const [reason, setReason] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [fieldError, setFieldError] = useState<string | undefined>();
@@ -37,7 +49,12 @@ export function RejectPostDialog({ open, onClose, workspaceSlug, postId, onRejec
       return;
     }
     startTransition(async () => {
-      const result = await rejectPostAction({ workspaceSlug, postId, reason });
+      const expectedUpdatedAt = getExpectedUpdatedAt();
+      if (!expectedUpdatedAt) {
+        setError("Reload the page and review the post again.");
+        return;
+      }
+      const result = await rejectPostAction({ workspaceSlug, postId, reason, expectedUpdatedAt });
       if (!result.ok) {
         setError(result.error.message);
         setFieldError(result.error.fieldErrors?.reason?.[0]);

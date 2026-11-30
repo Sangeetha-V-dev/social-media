@@ -264,6 +264,19 @@ describe("completeAccountSelectionAction", () => {
     expect(mocks.loadPendingConnection).not.toHaveBeenCalled();
   });
 
+  it("is rate limited per user before the waiting tokens are read", async () => {
+    actAs("owner");
+    mocks.rateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 900 });
+
+    expect(await completeAccountSelectionAction(input)).toMatchObject({
+      ok: false,
+      error: { code: "RATE_LIMITED", retryAfterSeconds: 900 },
+    });
+    expect(mocks.rateLimit).toHaveBeenCalledWith("accountSelection", TEST_IDS.user);
+    expect(mocks.loadPendingConnection).not.toHaveBeenCalled();
+    expect(mocks.connectAccounts).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["no account", { ...input, externalAccountIds: [] }],
     ["a duplicate account", { ...input, externalAccountIds: ["1001", "1001"] }],

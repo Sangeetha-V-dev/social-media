@@ -3,6 +3,8 @@ import "server-only";
 import { logger } from "@/lib/logger";
 import { createAdminClient, type AdminSupabaseClient } from "@/lib/supabase/admin";
 
+import { MEDIA_COLUMNS, type MediaRow } from "./assets";
+import type { MediaKind } from "./types";
 import { MEDIA_BUCKET } from "./upload-rules";
 
 /**
@@ -11,6 +13,9 @@ import { MEDIA_BUCKET } from "./upload-rules";
  * helpers take it from the `media_assets` row itself.
  *
  * - `usage_counters` has no write grant for users; `increment_usage` is service-role only.
+ * - `media_assets.status`, `size_bytes`, `mime_type` and `kind` have no update grant for users
+ *   (migration 18): they say what Storage really holds, so only the server writes them, after
+ *   it read the object's metadata. The quota release in `purgeDeletedMedia` relies on that.
  * - Contributors may upload but the storage policy lets only publishers delete objects, so
  *   a refused upload (wrong type, over the plan limit) is removed here.
  * - The daily cleanup job removes the files of deleted assets and abandoned uploads.
@@ -66,6 +71,86 @@ export async function removeStoredObject(
   }
 }
 
+export type FinalizeUploadInput = {
+  /** What Storage reports for the object, never what the browser claimed. */
+  sizeBytes: number;
+  mimeType: string;
+  kind: MediaKind;
+  /** Display hints measured by the browser. */
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+};
+
+export type FinalizeUploadResult =
+  | { status: "finalized"; row: MediaRow }
+  /** The row was not `uploading` any more: another request finished or refused it first. */
+  | { status: "not_uploading" }
+  | { status: "error"; code: string | null };
+
+/**
+ * Marks a reserved upload `ready` with the size and type read from Storage. One statement
+ * that only matches a row still `uploading`, so of two parallel requests one finalises (and
+ * counts the bytes) and the other gets `not_uploading`. Never throws.
+ */
+export async function finalizeUpload(
+  workspaceId: string,
+  assetId: string,
+  input: FinalizeUploadInput,
+  admin?: AdminSupabaseClient,
+): Promise<FinalizeUploadResult> {
+  try {
+    const { data, error } = await (admin ?? createAdminClient())
+      .from("media_assets")
+      .update({
+        size_bytes: input.sizeBytes,
+        mime_type: input.mimeType,
+        kind: input.kind,
+        width: input.width,
+        height: input.height,
+        duration_ms: input.kind === "video" ? input.durationMs : null,
+        status: "ready",
+      })
+      .eq("id", assetId)
+      .eq("workspace_id", workspaceId)
+      .eq("status", "uploading")
+      .select(MEDIA_COLUMNS)
+      .maybeSingle();
+    if (error) {
+      logger.error("Media asset could not be finalised", { workspaceId, assetId, code: error.code, reason: error.message });
+      return { status: "error", code: error.code ?? null };
+    }
+    return data ? { status: "finalized", row: data } : { status: "not_uploading" };
+  } catch (error) {
+    logger.error("Media asset could not be finalised", { workspaceId, assetId, error });
+    return { status: "error", code: null };
+  }
+}
+
+/** Marks a reserved upload `failed` (refused file, or no upload address). Never throws. */
+export async function markUploadFailed(
+  workspaceId: string,
+  assetId: string,
+  admin?: AdminSupabaseClient,
+): Promise<boolean> {
+  try {
+    const { error } = await (admin ?? createAdminClient())
+      .from("media_assets")
+      .update({ status: "failed" })
+      .eq("id", assetId)
+      .eq("workspace_id", workspaceId)
+      .eq("status", "uploading");
+    if (error) {
+      logger.warn("Media asset could not be marked as failed", { workspaceId, assetId, code: error.code });
+      return false;
+    }
+    return true;
+  } catch (error) {
+    logger.warn("Media asset could not be marked as failed", { workspaceId, assetId, error });
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Cleanup job (features/maintenance/worker.ts)
 // ---------------------------------------------------------------------------
@@ -115,6 +200,9 @@ export type PurgeDeletedMediaStats = {
  * one database function that deletes and decrements in a single transaction.
  *
  * Only `ready` assets were ever counted (`completeUploadAction`), so only they are released.
+ * The amount released is the row's `size_bytes`. That is safe because a row becomes `ready`
+ * only through `finalizeUpload`, which writes the size Storage reported, and a user session
+ * has no update grant on `size_bytes` or `status` (migration 18; pgTAP 120).
  * An asset that a post still references is skipped: its foreign key is `on delete no action`.
  */
 export async function purgeDeletedMedia(options: MediaCleanupOptions): Promise<PurgeDeletedMediaStats> {

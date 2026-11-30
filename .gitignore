@@ -34,6 +34,10 @@ yarn-error.log*
 .env*
 !.env.example
 
+# test output
+/test-results/
+/playwright-report/
+
 # vercel
 .vercel
 

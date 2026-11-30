@@ -52,7 +52,7 @@ select is(tests.run_as('a_contributor', $$update public.posts set status = 'pend
   'rows:1', 'status: a contributor submits the own draft for approval');
 select is(tests.run_as(u, $$update public.posts set status = 'approved' where id = tests.id('a_post_contributor')$$),
   expected, format('status: draft -> approved by %s -> %s', u, expected))
-from (values ('a_owner', 'rows:1'), ('a_admin', 'rows:1'), ('a_editor', 'rows:1'),
+from (values ('a_owner', 'error:42501'), ('a_admin', 'error:42501'), ('a_editor', 'error:42501'),
              ('a_contributor', 'error:42501'), ('a_viewer', 'rows:0')) t (u, expected);
 
 select is(tests.run_as(u, format($$update public.posts set status = %L where id = tests.id('a_post_editor')$$, s)),
@@ -68,8 +68,10 @@ select is(tests.run_as('a_contributor', $$update public.posts set status = 'appr
   'error:42501', 'status: a contributor cannot approve the own post');
 select is(tests.run_as('a_contributor', $$update public.posts set status = 'draft' where id = tests.id('a_post_contributor')$$),
   'rows:1', 'status: a contributor withdraws the own submission');
-select is(tests.exec_as('a_editor', $$update public.posts set status = 'approved' where id = tests.id('a_post_contributor')$$),
-  'rows:1', 'status: an editor approves (kept)');
+select is(tests.run_as_msg('a_editor', $$update public.posts set status = 'approved' where id = tests.id('a_post_contributor')$$),
+  'error:FORBIDDEN:post_status_transition', 'status: an editor cannot approve with a table update (approve_post only)');
+select is(tests.exec_as('a_editor', $$select public.approve_post(tests.id('a_post_contributor'))$$),
+  'rows:1', 'status: an editor approves through approve_post (kept)');
 select is(
   (select row(p.status, p.approved_by, p.approved_at is not null)::text from public.posts p where p.id = tests.id('a_post_contributor')),
   row('approved', tests.id('a_editor'), true)::text, 'status: approval records who approved and when');

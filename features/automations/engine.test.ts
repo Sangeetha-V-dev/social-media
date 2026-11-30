@@ -41,6 +41,8 @@ type MemoryRun = EngineRun & {
   status: RunStatus;
   dedupeKey: string;
   startedAt: Date | null;
+  /** `automation_runs.available_at`: not claimed before this time. */
+  availableAt: Date | null;
   errorMessage: string | null;
   lockedBy: string | null;
   claims: number;
@@ -80,6 +82,7 @@ function createWorld(start = "2026-11-30T12:00:00.000Z") {
         status: "queued",
         dedupeKey: input.dedupeKey,
         startedAt: null,
+        availableAt: null,
         errorMessage: null,
         lockedBy: null,
         claims: 0,
@@ -96,7 +99,14 @@ function createWorld(start = "2026-11-30T12:00:00.000Z") {
       return suggestions.filter((suggestion) => suggestion.runId === runId).map(({ id, status }) => ({ id, status }));
     },
     async claimRuns(batchSize, workerId) {
-      const due = runs.filter((run) => run.status === "queued" && workflows.get(run.workflowId)?.status === "active").slice(0, batchSize);
+      const due = runs
+        .filter(
+          (run) =>
+            run.status === "queued" &&
+            workflows.get(run.workflowId)?.status === "active" &&
+            (run.availableAt === null || run.availableAt <= now()),
+        )
+        .slice(0, batchSize);
       for (const run of due) {
         run.status = "running";
         run.lockedBy = workerId;
@@ -104,6 +114,16 @@ function createWorld(start = "2026-11-30T12:00:00.000Z") {
         run.claims += 1;
       }
       return due;
+    },
+    async deferRun(runId, until) {
+      // As `defer_automation_run`: only a running run, back to queued, not started.
+      const run = runs.find((item) => item.id === runId);
+      if (!run) throw new Error("NOT_FOUND");
+      if (run.status !== "running") throw new Error("CONFLICT");
+      run.status = "queued";
+      run.lockedBy = null;
+      run.startedAt = null;
+      run.availableAt = until;
     },
     async finishRun(runId, status, steps, errorMessage) {
       const run = runs.find((item) => item.id === runId);
@@ -173,6 +193,7 @@ function createWorld(start = "2026-11-30T12:00:00.000Z") {
       return { id };
     }),
     reserveAutoSend: vi.fn<ExecutorDeps["reserveAutoSend"]>(async () => true),
+    releaseAutoSend: vi.fn<ExecutorDeps["releaseAutoSend"]>(async () => true),
     sendCommentReply: vi.fn<ExecutorDeps["sendCommentReply"]>(async () => ({ externalId: "ext-reply" })),
     sendMessage: vi.fn<ExecutorDeps["sendMessage"]>(async () => ({ externalId: "ext-msg" })),
     createDraftPost: vi.fn<ExecutorDeps["createDraftPost"]>(async () => ({ postId: uuid(1, "ffffffff") })),
@@ -206,7 +227,7 @@ function createWorld(start = "2026-11-30T12:00:00.000Z") {
     const dedupeKey = `${type}:${entityId}`;
     const existing = runs.find((run) => run.workflowId === workflowId && run.dedupeKey === dedupeKey);
     if (existing) return existing;
-    const run: MemoryRun = { id: uuid(++counter), workspaceId: WORKSPACE, workflowId, triggerEvent, steps: [], status: "queued", dedupeKey, startedAt: null, errorMessage: null, lockedBy: null, claims: 0 };
+    const run: MemoryRun = { id: uuid(++counter), workspaceId: WORKSPACE, workflowId, triggerEvent, steps: [], status: "queued", dedupeKey, startedAt: null, availableAt: null, errorMessage: null, lockedBy: null, claims: 0 };
     runs.push(run);
     return run;
   }
@@ -264,6 +285,8 @@ describe("conditions", () => {
     world.addWorkflow(WF, notifyAndAssign);
     const positive = world.emit(WF, comment(1), { sentiment: "positive" });
     const unknown = world.emit(WF, comment(2), { sentiment: null });
+    // Long after the events: the wait for a sentiment is over (see "waiting for the sentiment").
+    world.advance(16 * 60_000);
 
     const stats = await world.pass();
 
@@ -274,6 +297,121 @@ describe("conditions", () => {
     expect(world.deps.notify).not.toHaveBeenCalled();
     expect(world.deps.assign).not.toHaveBeenCalled();
     expect(stats.skipped).toBe(2);
+  });
+
+  describe("waiting for the sentiment of a comment", () => {
+    it("puts the run back in the queue instead of skipping it, and claims it once per pass", async () => {
+      const world = createWorld();
+      world.addWorkflow(WF, notifyAndAssign);
+      const run = world.emit(WF, comment(1), { sentiment: null });
+
+      const stats = await world.pass();
+
+      expect(run.status).toBe("queued");
+      expect(run.errorMessage).toBeNull();
+      expect(run.startedAt).toBeNull();
+      // Offered again one minute later, not in the same pass (no busy loop).
+      expect(run.availableAt?.toISOString()).toBe("2026-11-30T12:01:00.000Z");
+      expect(run.claims).toBe(1);
+      expect(stats).toMatchObject({ claimed: 1, deferred: 1, skipped: 0, succeeded: 0, failed: 0 });
+      expect(world.deps.notify).not.toHaveBeenCalled();
+      expect(world.deps.assign).not.toHaveBeenCalled();
+    });
+
+    it("runs the actions on a later pass, once the sentiment is known and matches", async () => {
+      const world = createWorld();
+      world.addWorkflow(WF, notifyAndAssign);
+      const run = world.emit(WF, comment(1), { sentiment: null });
+      await world.pass();
+
+      // Thirty seconds later: too early, the run is not offered.
+      world.advance(30_000);
+      expect((await world.pass()).claimed).toBe(0);
+      expect(run.status).toBe("queued");
+
+      // The classifier has written the sentiment in the meantime.
+      world.emit(WF, comment(1), { sentiment: "negative" });
+      world.advance(30_000);
+      const stats = await world.pass();
+
+      expect(run.status).toBe("succeeded");
+      expect(run.claims).toBe(2);
+      expect(stats).toMatchObject({ claimed: 1, succeeded: 1, deferred: 0 });
+      expect(world.deps.notify).toHaveBeenCalledTimes(1);
+    });
+
+    it("is skipped normally on a later pass when the sentiment turns out not to match", async () => {
+      const world = createWorld();
+      world.addWorkflow(WF, notifyAndAssign);
+      const run = world.emit(WF, comment(1), { sentiment: null });
+      await world.pass();
+
+      world.emit(WF, comment(1), { sentiment: "positive" });
+      world.advance(60_000);
+      await world.pass();
+
+      expect(run.status).toBe("skipped");
+      expect(run.errorMessage).toBe("Conditions not met: The sentiment is positive, which is not in the list.");
+    });
+
+    it("keeps waiting pass after pass, and gives up 15 minutes after the event with the reason", async () => {
+      const world = createWorld();
+      world.addWorkflow(WF, notifyAndAssign);
+      const run = world.emit(WF, comment(1), { sentiment: null });
+
+      let deferred = 0;
+      for (let minute = 0; minute < 15; minute += 1) {
+        const stats = await world.pass();
+        deferred += stats.deferred;
+        expect(run.status).toBe("queued");
+        world.advance(60_000);
+      }
+      expect(deferred).toBe(15);
+
+      // 15 minutes after the event: decided with what is known.
+      const stats = await world.pass();
+
+      expect(run.status).toBe("skipped");
+      expect(run.errorMessage).toBe("Conditions not met: The sentiment of this comment is not known yet.");
+      expect(stats).toMatchObject({ claimed: 1, skipped: 1, deferred: 0 });
+      expect(world.deps.notify).not.toHaveBeenCalled();
+    });
+
+    it("never waits past the 15 minutes: the last wait ends at the deadline", async () => {
+      const world = createWorld();
+      world.addWorkflow(WF, notifyAndAssign);
+      const run = world.emit(WF, comment(1), { sentiment: null });
+      world.advance(14 * 60_000 + 40_000);
+
+      await world.pass();
+
+      expect(run.status).toBe("queued");
+      expect(run.availableAt?.toISOString()).toBe("2026-11-30T12:15:00.000Z");
+    });
+
+    it("does not wait when the workflow has no sentiment condition", async () => {
+      const world = createWorld();
+      world.addWorkflow(WF, { ...notifyAndAssign, conditions: [] });
+      const run = world.emit(WF, comment(1), { sentiment: null });
+
+      const stats = await world.pass();
+
+      expect(run.status).toBe("succeeded");
+      expect(stats.deferred).toBe(0);
+    });
+
+    it("does not count a waiting run towards the hourly cap", async () => {
+      const world = createWorld();
+      world.addWorkflow(WF, notifyAndAssign);
+      const waiting = world.emit(WF, comment(1), { sentiment: null });
+      await world.pass({ maxRunsPerWorkflowPerHour: 1 });
+      expect(waiting.status).toBe("queued");
+
+      const other = world.emit(WF, comment(2), { sentiment: "negative" });
+      await world.pass({ maxRunsPerWorkflowPerHour: 1 });
+
+      expect(other.status).toBe("succeeded");
+    });
   });
 
   it("asks whether the author is new only when a condition needs it", async () => {
@@ -689,7 +827,23 @@ describe("helpers", () => {
     expect(readStoredEvent({ type: "comment_received", workspaceId: WORKSPACE, entityId: comment(1), occurredAt: "2026-11-30T12:00:00Z" })).toMatchObject({
       type: "comment_received",
       socialAccountId: null,
+      payload: {},
     });
+  });
+
+  it("reads the stored payload, so the error code of a failed post is available", () => {
+    const base = { type: "post_failed", workspaceId: WORKSPACE, entityId: comment(1), occurredAt: "2026-11-30T12:00:00Z", origin: "publisher" };
+
+    expect(readStoredEvent({ ...base, payload: { errorCode: "rate_limit" } })?.payload).toEqual({ errorCode: "rate_limit" });
+    // Stored JSON is not trusted: only short keys with plain values are kept.
+    expect(
+      readStoredEvent({
+        ...base,
+        payload: { errorCode: "auth", attempts: 3, final: true, note: null, nested: { a: 1 }, list: [1], ["k".repeat(61)]: "x", long: "y".repeat(400) },
+      })?.payload,
+    ).toEqual({ errorCode: "auth", attempts: 3, final: true, note: null, long: "y".repeat(300) });
+    expect(readStoredEvent({ ...base, payload: "errorCode=auth" })?.payload).toEqual({});
+    expect(readStoredEvent({ ...base, payload: ["auth"] })?.payload).toEqual({});
   });
 
   it("leaves a finished step alone", () => {

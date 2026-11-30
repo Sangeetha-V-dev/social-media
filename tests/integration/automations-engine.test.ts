@@ -257,6 +257,119 @@ describe("event → run → approval queue → decision", () => {
   });
 });
 
+describe("an older draft for the same comment", () => {
+  it("is closed as expired when an automation stores a newer one, like a manual draft", async () => {
+    // The archive workflow is still paused here: only the AI draft workflow matches.
+    const commentId = await insertComment("supersede");
+    const older = await must(
+      "older suggestion",
+      admin
+        .from("ai_reply_suggestions")
+        .insert({ workspace_id: GLOBEX_ID, target_type: "comment", comment_id: commentId, suggested_text: "An older draft", status: "pending_approval" })
+        .select("id")
+        .single(),
+    );
+
+    expect((await enqueueAutomationEvent(commentEvent(commentId), enqueueDeps())).enqueued).toBe(1);
+    await runAutomations(jobContext(), deps());
+
+    const { data: suggestions } = await admin
+      .from("ai_reply_suggestions")
+      .select("id, status, automation_run_id")
+      .eq("workspace_id", GLOBEX_ID)
+      .eq("comment_id", commentId)
+      .order("created_at");
+    expect(suggestions).toHaveLength(2);
+    expect(suggestions?.find((item) => item.id === older.id)?.status).toBe("expired");
+    const newer = suggestions?.find((item) => item.id !== older.id);
+    expect(newer).toMatchObject({ status: "pending_approval" });
+    expect(newer?.automation_run_id).not.toBeNull();
+
+    // Leave nothing waiting for the next tests.
+    await admin.from("ai_reply_suggestions").update({ status: "rejected" }).eq("id", newer?.id ?? "");
+    await runAutomations(jobContext(), deps());
+  });
+});
+
+describe("a workflow that asks for the sentiment of a comment", () => {
+  let workflowId: string;
+  let commentId: string;
+
+  async function theRun() {
+    const { data, error } = await admin
+      .from("automation_runs")
+      .select("id, status, available_at, started_at, locked_by, error_message, steps")
+      .eq("workflow_id", workflowId)
+      .single();
+    if (error) throw new Error(error.message);
+    return data;
+  }
+
+  it("waits in the queue while the comment is not classified, instead of being skipped", async () => {
+    await admin.from("automation_workflows").update({ status: "paused" }).eq("id", draftWorkflowId);
+    const row = await must(
+      "sentiment workflow",
+      admin
+        .from("automation_workflows")
+        .insert({
+          workspace_id: GLOBEX_ID,
+          name: `Integration sentiment ${seed}`,
+          status: "active",
+          trigger_type: "comment_received",
+          trigger_config: {},
+          conditions: [
+            { type: "account", accountIds: [accountId] },
+            { type: "sentiment", sentiments: ["negative"] },
+          ],
+          actions: [{ type: "archive" }],
+          requires_approval: true,
+        })
+        .select("id")
+        .single(),
+    );
+    workflowId = row.id;
+    commentId = await insertComment("sentiment");
+    expect((await enqueueAutomationEvent(commentEvent(commentId), enqueueDeps())).enqueued).toBe(1);
+
+    const before = Date.now();
+    const stats = await runAutomations(jobContext(), deps());
+
+    expect(Number(stats.deferred)).toBe(1);
+    expect(Number(stats.skipped)).toBe(0);
+    const run = await theRun();
+    expect(run).toMatchObject({ status: "queued", started_at: null, locked_by: null, error_message: null });
+    // Offered again about a minute later, by the database's own claim.
+    const availableAt = Date.parse(run.available_at ?? "");
+    expect(availableAt).toBeGreaterThan(before + 30_000);
+    expect(availableAt).toBeLessThan(Date.now() + 90_000);
+  });
+
+  it("is not claimed again before its time, also not by a second pass right away", async () => {
+    const stats = await runAutomations(jobContext(), deps());
+    expect(Number(stats.claimed)).toBe(0);
+    expect((await theRun()).status).toBe("queued");
+  });
+
+  it("runs once the sentiment is known and its time has come", async () => {
+    await admin.from("comments").update({ sentiment: "negative" }).eq("workspace_id", GLOBEX_ID).eq("id", commentId);
+    // The minute has passed.
+    await admin.from("automation_runs").update({ available_at: new Date(Date.now() - 1000).toISOString() }).eq("workflow_id", workflowId);
+
+    const stats = await runAutomations(jobContext(), deps());
+
+    expect(Number(stats.succeeded)).toBe(1);
+    const run = await theRun();
+    expect(run.status).toBe("succeeded");
+    expect(parseSteps(run.steps).map((step) => [step.type, step.status])).toEqual([
+      ["conditions", "succeeded"],
+      ["archive", "succeeded"],
+    ]);
+    const { data: comment } = await admin.from("comments").select("status").eq("id", commentId).single();
+    expect(comment?.status).toBe("archived");
+    await admin.from("automation_workflows").update({ status: "paused" }).eq("id", workflowId);
+  });
+});
+
 describe("two workers at the same time", () => {
   it("process every run exactly once", async () => {
     await admin.from("automation_workflows").update({ status: "paused" }).eq("id", draftWorkflowId);

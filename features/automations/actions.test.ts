@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   authorizeAction: vi.fn(),
   requireWorkspacePermission: vi.fn(),
   logActivity: vi.fn(),
+  rateLimit: vi.fn(),
   assertWithinLimit: vi.fn(),
   listWorkspaceMembers: vi.fn(),
   revalidatePath: vi.fn(),
@@ -17,6 +18,7 @@ vi.mock("@/lib/dal/workspace", () => ({
   requireWorkspacePermission: mocks.requireWorkspacePermission,
 }));
 vi.mock("@/lib/audit/log", () => ({ logActivity: mocks.logActivity }));
+vi.mock("@/lib/security/rate-limit", () => ({ rateLimit: mocks.rateLimit }));
 vi.mock("@/features/billing/limits", () => ({ assertWithinLimit: mocks.assertWithinLimit }));
 vi.mock("@/features/team/queries", () => ({ listWorkspaceMembers: mocks.listWorkspaceMembers }));
 vi.mock("@/lib/ai/registry", () => ({ getAIAvailability: () => ({ available: false, reason: "missing_key" }) }));
@@ -127,6 +129,7 @@ beforeEach(() => {
   mocks.authorizeAction.mockImplementation(authorizeWith(state));
   mocks.assertWithinLimit.mockResolvedValue({ ok: true, metric: "automations", limit: 10, used: 1, planName: "Pro" });
   mocks.logActivity.mockResolvedValue(true);
+  mocks.rateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
   mocks.listWorkspaceMembers.mockResolvedValue([
     { memberId: TEST_IDS.member, userId: TEST_IDS.user, role: "owner", status: "active", joinedAt: "", fullName: "Olivia Owner", avatarUrl: null, email: null, isSelf: true },
   ]);
@@ -231,13 +234,22 @@ describe("createWorkflowAction", () => {
       created_by: TEST_IDS.user,
     });
     expect(mocks.assertWithinLimit).toHaveBeenCalledWith(state.ctx, "automations");
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      state.ctx,
-      "automation.created",
-      { type: "automation_workflow", id: WORKFLOW },
-      expect.objectContaining({ trigger: "comment_received", actions: ["create_notification", "assign_to_member"] }),
-    );
+    // `automation.created` is written by the workflow trigger in the same transaction.
+    expect(mocks.logActivity).not.toHaveBeenCalled();
     expect(mocks.revalidatePath).toHaveBeenCalledWith("/w/acme/automations");
+  });
+
+  it.each([
+    ["createWorkflowAction", () => createWorkflowAction(create)],
+    ["updateWorkflowAction", () => updateWorkflowAction({ ...ref, name: "Renamed" })],
+    ["activateWorkflowAction", () => activateWorkflowAction(ref)],
+  ])("%s is rate limited per user before anything is read or written", async (_name, run) => {
+    const supabase = actAs("owner");
+    mocks.rateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 12 });
+
+    expect(await run()).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", retryAfterSeconds: 12 } });
+    expect(mocks.rateLimit).toHaveBeenCalledWith("automationWrite", TEST_IDS.user);
+    expect(supabase.from).not.toHaveBeenCalled();
   });
 
   it("reports step errors by their path, for the builder", async () => {
@@ -270,7 +282,7 @@ describe("createWorkflowAction", () => {
 });
 
 describe("updateWorkflowAction", () => {
-  it("saves the new steps, bumps the version and audits", async () => {
+  it("saves the new steps and bumps the version (the database audits the change)", async () => {
     const supabase = actAs("admin", {
       automation_workflows: [workflowRow(notifyAndAssign), workflowRow(templateReply, { definition_version: 2, name: "Renamed" })],
     });
@@ -289,7 +301,7 @@ describe("updateWorkflowAction", () => {
     });
     expect(update?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
     expect(update?.has("eq", "id", WORKFLOW)).toBe(true);
-    expect(mocks.logActivity).toHaveBeenCalledWith(state.ctx, "automation.updated", { type: "automation_workflow", id: WORKFLOW }, expect.objectContaining({ definitionChanged: true, version: 2 }));
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it("answers NOT_FOUND for a workflow of another workspace", async () => {
@@ -310,21 +322,28 @@ describe("updateWorkflowAction", () => {
     expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
-  it("refuses to widen a workflow with auto-send to a platform outside the policy", async () => {
+  it("saves changed steps of a workflow with auto-send and returns it with auto-send off, as the database left it", async () => {
+    const changed = { ...templateReply, actions: [{ type: "send_template_reply" as const, text: "New text" }] };
     const supabase = actAs("owner", {
-      automation_workflows: workflowRow(templateReply, { auto_send_enabled: true, auto_send_daily_cap: 5 }),
+      automation_workflows: [
+        workflowRow(templateReply, { auto_send_enabled: true, auto_send_daily_cap: 5 }),
+        // What the row looks like after the trigger: the opt-in is cleared.
+        workflowRow(changed, { auto_send_enabled: false, auto_send_daily_cap: null, definition_version: 2 }),
+      ],
       social_accounts: ACCOUNTS,
     });
 
-    const result = await updateWorkflowAction({ ...ref, definition: { ...templateReply, actions: [{ type: "send_template_reply", text: "New text" }] } });
+    const result = await updateWorkflowAction({ ...ref, definition: changed });
 
-    expect(result).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
-    expect(supabase.queriesFor("automation_workflows")).toHaveLength(1);
+    expect(result).toMatchObject({ ok: true, data: { autoSend: { enabled: false, dailyCap: null } } });
+    // The action never writes the auto-send columns itself.
+    const update = supabase.queriesFor("automation_workflows")[1]?.argsOf("update")?.[0] as Record<string, unknown>;
+    expect(Object.keys(update).some((key) => key.startsWith("auto_send") || key === "requires_approval")).toBe(false);
   });
 });
 
 describe("activateWorkflowAction", () => {
-  it("activates a workflow whose steps every targeted account supports, and audits", async () => {
+  it("activates a workflow whose steps every targeted account supports (the database audits it)", async () => {
     const supabase = actAs("owner", { automation_workflows: [workflowRow(notifyAndAssign), { data: [{ id: WORKFLOW }] }], social_accounts: ACCOUNTS });
 
     const result = await activateWorkflowAction(ref);
@@ -334,7 +353,22 @@ describe("activateWorkflowAction", () => {
     expect(update?.argsOf("update")?.[0]).toEqual({ status: "active" });
     expect(update?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
     expect(mocks.assertWithinLimit).toHaveBeenCalledWith(state.ctx, "automations", 0);
-    expect(mocks.logActivity).toHaveBeenCalledWith(state.ctx, "automation.activated", { type: "automation_workflow", id: WORKFLOW }, { from: "draft" });
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it("passes on the plan limit of the database when the activation is refused there", async () => {
+    actAs("owner", {
+      automation_workflows: [
+        workflowRow(notifyAndAssign),
+        { error: { code: "SF429", message: "LIMIT_REACHED", details: "max_automations" } },
+      ],
+      social_accounts: ACCOUNTS,
+    });
+
+    const result = await activateWorkflowAction(ref);
+
+    expect(result).toMatchObject({ ok: false, error: { code: "LIMIT_REACHED" } });
+    if (!result.ok) expect(result.error.message).toContain("as many automations as its plan allows");
   });
 
   it("refuses with the reason when a targeted account's platform cannot do a step", async () => {
@@ -381,11 +415,11 @@ describe("activateWorkflowAction", () => {
 });
 
 describe("pauseWorkflowAction and deleteWorkflowAction", () => {
-  it("pauses an active workflow and audits", async () => {
+  it("pauses an active workflow (the database audits it)", async () => {
     const supabase = actAs("admin", { automation_workflows: [workflowRow(notifyAndAssign, { status: "active" }), { data: [{ id: WORKFLOW }] }] });
     expect(await pauseWorkflowAction(ref)).toEqual({ ok: true, data: undefined });
     expect(supabase.queriesFor("automation_workflows")[1]?.argsOf("update")?.[0]).toEqual({ status: "paused" });
-    expect(mocks.logActivity).toHaveBeenCalledWith(state.ctx, "automation.paused", { type: "automation_workflow", id: WORKFLOW }, { from: "active" });
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it("does not pause a draft", async () => {
@@ -393,13 +427,13 @@ describe("pauseWorkflowAction and deleteWorkflowAction", () => {
     expect(await pauseWorkflowAction(ref)).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
   });
 
-  it("deletes inside the workspace and audits", async () => {
+  it("deletes inside the workspace (the database audits it)", async () => {
     const supabase = actAs("owner", { automation_workflows: { data: [{ id: WORKFLOW, name: "Negative comments" }] } });
     expect(await deleteWorkflowAction(ref)).toEqual({ ok: true, data: undefined });
     const query = supabase.queriesFor("automation_workflows")[0];
     expect(query?.argsOf("delete")).toBeDefined();
     expect(query?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
-    expect(mocks.logActivity).toHaveBeenCalledWith(state.ctx, "automation.deleted", { type: "automation_workflow", id: WORKFLOW }, { name: "Negative comments" });
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it("answers NOT_FOUND when nothing was deleted", async () => {

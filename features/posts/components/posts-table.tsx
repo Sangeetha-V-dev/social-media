@@ -227,7 +227,13 @@ export function PostsTable({ workspaceSlug, timezone, role, posts, filtered }: P
                 onClick={() =>
                   runOnEach(
                     approvable.map((post) => post.id),
-                    (postId) => approvePostAction({ workspaceSlug, postId }),
+                    (postId) =>
+                      approvePostAction({
+                        workspaceSlug,
+                        postId,
+                        // The version this list shows: a post edited since is not approved.
+                        expectedUpdatedAt: byId.get(postId)?.updatedAt ?? "",
+                      }),
                     (count) => (count === 1 ? "1 post approved" : `${count} posts approved`),
                   )
                 }

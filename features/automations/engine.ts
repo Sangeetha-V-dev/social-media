@@ -2,7 +2,7 @@ import { AUTOMATION_LIMITS } from "@/lib/automations/constants";
 import { evaluateConditions, type ConditionFacts } from "@/lib/automations/conditions";
 import type { WorkflowDefinition } from "@/lib/automations/definition";
 import { findDueSlot, type ScheduleTrigger } from "@/lib/automations/schedule";
-import type { AutomationTriggerType, Sentiment, StoredAutomationEvent } from "@/lib/automations/types";
+import type { AutomationEventPayload, AutomationTriggerType, Sentiment, StoredAutomationEvent } from "@/lib/automations/types";
 import { routes } from "@/lib/constants/routes";
 import { utcToZonedDateTime } from "@/lib/utils/timezone";
 
@@ -21,6 +21,10 @@ import { parseSteps, type RunStatus, type StepResult } from "./types";
  *   4. claim queued runs in small batches and process each one, until the queue is empty or
  *      the time budget is used
  * An error in one run never stops the pass.
+ *
+ * A run whose workflow asks for the sentiment of a comment that is not classified yet is not
+ * decided at once: it goes back to the queue (`deferRun`) and is looked at again on a later
+ * pass, until the sentiment is known or `sentimentWaitMinutes` have passed since the event.
  */
 
 export type EngineRun = {
@@ -71,6 +75,11 @@ export interface AutomationStore {
   listSuggestions(workspaceId: string, runId: string): Promise<SuggestionState[]>;
   /** `claim_automation_runs`: each queued run is handed to exactly one worker. */
   claimRuns(batchSize: number, workerId: string): Promise<EngineRun[]>;
+  /**
+   * `defer_automation_run`: puts a claimed run back in the queue, not to be claimed again
+   * before `until`. Only called before any action of the run was executed.
+   */
+  deferRun(runId: string, until: Date): Promise<void>;
   /** `finish_automation_run`. Returns the workflow's status afterwards. */
   finishRun(runId: string, status: Exclude<RunStatus, "queued" | "running">, steps: StepResult[], errorMessage: string | null): Promise<string>;
   getWorkflow(workspaceId: string, workflowId: string): Promise<EngineWorkflow | null>;
@@ -94,6 +103,10 @@ export type EngineOptions = {
   claimBatchSize?: number;
   maxRunsPerWorkflowPerHour?: number;
   maxRunsPerWorkspacePerDay?: number;
+  /** How long a run waits for the sentiment of its comment, counted from the event. */
+  sentimentWaitMinutes?: number;
+  /** How long a waiting run stays out of the queue before it is looked at again. */
+  sentimentRecheckSeconds?: number;
   logError?: (message: string, fields: Record<string, unknown>) => void;
 };
 
@@ -106,6 +119,8 @@ export type EngineStats = {
   failed: number;
   skipped: number;
   waitingApproval: number;
+  /** Runs put back in the queue to wait for a fact that is not known yet. */
+  deferred: number;
   workflowsPaused: number;
   stoppedForTime: boolean;
 };
@@ -113,6 +128,27 @@ export type EngineStats = {
 type Settings = Required<Omit<EngineOptions, "logError">> & { logError: NonNullable<EngineOptions["logError"]> };
 
 const storedEventSchemaKeys = ["type", "workspaceId", "entityId", "occurredAt"] as const;
+
+const MAX_PAYLOAD_KEYS = 20;
+const MAX_PAYLOAD_KEY_LENGTH = 60;
+const MAX_PAYLOAD_TEXT_LENGTH = 300;
+
+/**
+ * The stored `payload` (for example `{ errorCode }` of a failed post), with the same bounds
+ * as `enqueueAutomationEvent` writes it: short keys, and only text, numbers, booleans or
+ * null as values. Anything else is left out; a payload that is not an object is empty.
+ */
+export function readStoredPayload(value: unknown): AutomationEventPayload {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  const payload: Record<string, string | number | boolean | null> = {};
+  for (const [key, item] of Object.entries(value).slice(0, MAX_PAYLOAD_KEYS)) {
+    if (key.length === 0 || key.length > MAX_PAYLOAD_KEY_LENGTH) continue;
+    if (typeof item === "string") payload[key] = item.slice(0, MAX_PAYLOAD_TEXT_LENGTH);
+    else if (typeof item === "boolean" || item === null) payload[key] = item;
+    else if (typeof item === "number" && Number.isFinite(item)) payload[key] = item;
+  }
+  return payload;
+}
 
 /** Reads `trigger_event` leniently: it was written by this code, but it is still stored JSON. */
 export function readStoredEvent(value: unknown): StoredAutomationEvent | null {
@@ -131,7 +167,7 @@ export function readStoredEvent(value: unknown): StoredAutomationEvent | null {
     entityId: record.entityId as string,
     occurredAt: record.occurredAt as string,
     origin: typeof record.origin === "string" ? (record.origin as StoredAutomationEvent["origin"]) : "contact",
-    payload: {},
+    payload: readStoredPayload(record.payload),
   };
 }
 
@@ -186,7 +222,7 @@ async function enqueueDueSchedules(store: AutomationStore, settings: Settings): 
 // After a run is closed
 // ---------------------------------------------------------------------------
 
-type Tally = Pick<EngineStats, "succeeded" | "failed" | "skipped" | "waitingApproval" | "workflowsPaused">;
+type Tally = Pick<EngineStats, "succeeded" | "failed" | "skipped" | "waitingApproval" | "deferred" | "workflowsPaused">;
 
 async function closeRun(
   store: AutomationStore,
@@ -294,7 +330,7 @@ async function resolveApprovals(store: AutomationStore, deps: ExecutorDeps, sett
       const status = runStatusOf(next) === "failed" ? "failed" : "succeeded";
       const workflow = status === "failed" ? await store.getWorkflow(run.workspaceId, run.workflowId) : null;
       // Counted as resolved, not again as succeeded or failed.
-      const local: Tally = { succeeded: 0, failed: 0, skipped: 0, waitingApproval: 0, workflowsPaused: 0 };
+      const local: Tally = { succeeded: 0, failed: 0, skipped: 0, waitingApproval: 0, deferred: 0, workflowsPaused: 0 };
       await closeRun(
         store, deps, settings, run, workflow, status, next,
         status === "failed" ? "An approved reply could not be sent." : null,
@@ -374,6 +410,24 @@ async function processRun(
     account = loaded.account;
     target = loaded.target;
     Object.assign(facts, loaded.facts);
+    // The sentiment of a comment is written a little after the comment itself. A workflow
+    // that asks for it waits for it instead of deciding "not known yet" at once: the run goes
+    // back to the queue and a later pass looks again. After `sentimentWaitMinutes` (counted
+    // from the event) it is decided with what is known, which skips it with that reason.
+    if (
+      event.type === "comment_received" &&
+      facts.sentiment === null &&
+      definition.conditions.some((condition) => condition.type === "sentiment")
+    ) {
+      const deadline = Date.parse(event.occurredAt) + settings.sentimentWaitMinutes * 60_000;
+      if (now.getTime() < deadline) {
+        const until = new Date(Math.min(now.getTime() + settings.sentimentRecheckSeconds * 1000, deadline));
+        await store.deferRun(run.id, until);
+        tally.deferred += 1;
+        return;
+      }
+    }
+
     if (definition.conditions.some((condition) => condition.type === "author_is_new")) {
       facts.authorIsNew = await store.isAuthorNew(event);
     }
@@ -438,12 +492,14 @@ export async function runAutomationPass(
     claimBatchSize: options.claimBatchSize ?? AUTOMATION_LIMITS.claimBatchSize,
     maxRunsPerWorkflowPerHour: options.maxRunsPerWorkflowPerHour ?? AUTOMATION_LIMITS.maxRunsPerWorkflowPerHour,
     maxRunsPerWorkspacePerDay: options.maxRunsPerWorkspacePerDay ?? AUTOMATION_LIMITS.maxRunsPerWorkspacePerDay,
+    sentimentWaitMinutes: options.sentimentWaitMinutes ?? AUTOMATION_LIMITS.sentimentWaitMinutes,
+    sentimentRecheckSeconds: options.sentimentRecheckSeconds ?? AUTOMATION_LIMITS.sentimentRecheckSeconds,
     logError: options.logError ?? (() => undefined),
   };
-  const tally: Tally = { succeeded: 0, failed: 0, skipped: 0, waitingApproval: 0, workflowsPaused: 0 };
+  const tally: Tally = { succeeded: 0, failed: 0, skipped: 0, waitingApproval: 0, deferred: 0, workflowsPaused: 0 };
   const stats: EngineStats = {
     scheduled: 0, interrupted: 0, approvalsResolved: 0, claimed: 0,
-    succeeded: 0, failed: 0, skipped: 0, waitingApproval: 0, workflowsPaused: 0, stoppedForTime: false,
+    succeeded: 0, failed: 0, skipped: 0, waitingApproval: 0, deferred: 0, workflowsPaused: 0, stoppedForTime: false,
   };
 
   const guarded = async (label: string, work: () => Promise<number>): Promise<number> => {

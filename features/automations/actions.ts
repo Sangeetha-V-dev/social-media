@@ -3,11 +3,18 @@
 import { revalidatePath } from "next/cache";
 
 import { assertWithinLimit } from "@/features/billing/limits";
-import { internalFailure, rpcErrorToResult, workspaceSlugOf, type ActionFailure } from "@/features/workspaces/action-helpers";
-import { logActivity } from "@/lib/audit/log";
-import { definitionSendsExternally, definitionToColumns, type WorkflowDefinition } from "@/lib/automations/definition";
+import {
+  databaseRefusal,
+  internalFailure,
+  rpcErrorToResult,
+  workspaceSlugOf,
+  type ActionFailure,
+  type RpcReasonMessage,
+} from "@/features/workspaces/action-helpers";
+import { definitionToColumns, type WorkflowDefinition } from "@/lib/automations/definition";
 import { routes } from "@/lib/constants/routes";
 import { authorizeAction, type WorkspaceContext } from "@/lib/dal/workspace";
+import { rateLimit } from "@/lib/security/rate-limit";
 import { fail, ok, type ActionResult } from "@/lib/utils/result";
 import type { Json } from "@/types/database.types";
 import type { z } from "zod";
@@ -29,7 +36,7 @@ import { fetchBuilderAccounts, fetchWorkflowRow, toWorkflowDto, WORKFLOW_COLUMNS
 
 /**
  * Automation Server Actions (docs/API_DOCUMENTATION.md 4.9). Every one is a public endpoint:
- * session → membership → permission → Zod → work → audit log.
+ * session → membership → permission → rate limit → Zod → work → audit log.
  *
  * - Managing workflows needs `automations.manage` (owner, admin); the auto-send opt-in needs
  *   `automations.enable_auto_send` and goes through the audited database functions.
@@ -37,9 +44,31 @@ import { fetchBuilderAccounts, fetchWorkflowRow, toWorkflowDto, WORKFLOW_COLUMNS
  *   membership, and Row Level Security applies to every statement (session client only).
  * - `requires_approval` is never taken from the browser: it stays true until the audited
  *   opt-in switches it.
+ * - The database guards every write of a workflow, however it arrives (migration 18, trigger
+ *   `automation_workflows_guard`): it writes the audit entries (`automation.created`,
+ *   `.updated`, `.activated`, `.paused`, `.deleted`) in the same transaction, refuses an
+ *   activation over the plan's number of active automations, and switches sending without
+ *   approval off whenever the trigger, the conditions or the actions change. Those audit
+ *   entries are therefore not written here again (they carry no IP address or user agent).
+ * - The platform capability check stays here: it needs the adapters' capability data, which
+ *   the database does not have.
  */
 
 const NOT_FOUND_MESSAGE = "This workflow does not exist or you do not have access to it.";
+
+/** Refusals of the workflow trigger. */
+const WORKFLOW_REASONS: Record<string, RpcReasonMessage> = {
+  max_automations:
+    "This workspace already runs as many automations as its plan allows. Pause another one or upgrade the plan.",
+};
+
+async function checkWriteRate<T>(ctx: WorkspaceContext): Promise<ActionFailure<T> | null> {
+  const limit = await rateLimit("automationWrite", ctx.user.id);
+  if (limit.allowed) return null;
+  return fail<T>("RATE_LIMITED", "You are making changes too quickly. Wait a moment and try again.", {
+    retryAfterSeconds: limit.retryAfterSeconds,
+  }) as ActionFailure<T>;
+}
 
 function invalid<T>(error: z.ZodError): ActionFailure<T> {
   return fail<T>("VALIDATION", "Check the highlighted steps and try again.", {
@@ -99,6 +128,9 @@ export async function createWorkflowAction(input: unknown): Promise<ActionResult
   if (!auth.ok) return auth;
   const { ctx } = auth;
 
+  const limited = await checkWriteRate<{ workflowId: string }>(ctx);
+  if (limited) return limited;
+
   const parsed = createWorkflowSchema.safeParse(input);
   if (!parsed.success) return invalid(parsed.error);
   const { name, description, definition } = parsed.data;
@@ -124,21 +156,26 @@ export async function createWorkflowAction(input: unknown): Promise<ActionResult
     })
     .select("id")
     .single();
-  if (error || !data) return internalFailure("Workflow insert failed", error ?? {});
+  if (error) return databaseRefusal(error, WORKFLOW_REASONS) ?? internalFailure("Workflow insert failed", error);
+  if (!data) return internalFailure("Workflow insert failed", {});
 
-  await logActivity(ctx, "automation.created", { type: "automation_workflow", id: data.id }, {
-    trigger: columns.trigger_type,
-    conditions: columns.conditions.length,
-    actions: columns.actions.map((action) => action.type),
-  });
   revalidate(ctx);
   return ok({ workflowId: data.id });
 }
 
+/**
+ * Saves a new name, description or definition. Changing the trigger, the conditions or the
+ * actions switches sending without approval off (the database does it in the same statement):
+ * the opt-in was given for the steps of that moment and has to be given again for the new
+ * ones. The returned workflow shows the new state.
+ */
 export async function updateWorkflowAction(input: unknown): Promise<ActionResult<WorkflowDto>> {
   const auth = await authorizeAction<WorkflowDto>(workspaceSlugOf(input), "automations.manage");
   if (!auth.ok) return auth;
   const { ctx } = auth;
+
+  const limited = await checkWriteRate<WorkflowDto>(ctx);
+  if (limited) return limited;
 
   const parsed = updateWorkflowSchema.safeParse(input);
   if (!parsed.success) return invalid(parsed.error);
@@ -153,13 +190,6 @@ export async function updateWorkflowAction(input: unknown): Promise<ActionResult
     if (row.status === "active") {
       const failure = await capabilityFailure<WorkflowDto>(ctx, definition);
       if (failure) return failure;
-    }
-    // The opt-in was given for the steps and accounts of that moment.
-    if (row.auto_send_enabled) {
-      const failure = definitionSendsExternally(definition) ? await autoSendFailure<WorkflowDto>(ctx, definition) : null;
-      if (failure) {
-        return fail("CONFLICT", `${failure.error.message} Turn off sending without approval first, then save this change.`);
-      }
     }
   }
 
@@ -183,15 +213,9 @@ export async function updateWorkflowAction(input: unknown): Promise<ActionResult
     .eq("id", workflowId)
     .select(WORKFLOW_COLUMNS)
     .maybeSingle();
-  if (error) return internalFailure("Workflow update failed", error);
+  if (error) return databaseRefusal(error, WORKFLOW_REASONS) ?? internalFailure("Workflow update failed", error);
   if (!data) return fail("NOT_FOUND", NOT_FOUND_MESSAGE);
 
-  await logActivity(ctx, "automation.updated", { type: "automation_workflow", id: workflowId }, {
-    renamed: name !== undefined && name !== row.name,
-    definitionChanged: columns !== null,
-    version: data.definition_version,
-    ...(columns ? { trigger: columns.trigger_type, actions: columns.actions.map((action) => action.type) } : {}),
-  });
   revalidate(ctx, workflowId);
   return ok(toWorkflowDto(data));
 }
@@ -214,7 +238,6 @@ export async function deleteWorkflowAction(input: unknown): Promise<ActionResult
   if (error) return internalFailure("Workflow delete failed", error);
   if (!data || data.length === 0) return fail("NOT_FOUND", NOT_FOUND_MESSAGE);
 
-  await logActivity(ctx, "automation.deleted", { type: "automation_workflow", id: workflowId }, { name: data[0]?.name ?? null });
   revalidate(ctx, workflowId);
   return ok();
 }
@@ -225,12 +248,17 @@ export async function deleteWorkflowAction(input: unknown): Promise<ActionResult
 
 /**
  * Switches the workflow on. Refused when a step is not possible for a targeted account
- * (platform capability) or when the workspace is over the plan's automation limit.
+ * (platform capability) or when the workspace is over the plan's automation limit. The
+ * database checks the plan again when the status changes: the number of active workflows
+ * may not pass the limit.
  */
 export async function activateWorkflowAction(input: unknown): Promise<ActionResult> {
   const auth = await authorizeAction(workspaceSlugOf(input), "automations.manage");
   if (!auth.ok) return auth;
   const { ctx } = auth;
+
+  const limited = await checkWriteRate<void>(ctx);
+  if (limited) return limited;
 
   const parsed = workflowRefSchema.safeParse(input);
   if (!parsed.success) return invalid(parsed.error);
@@ -258,10 +286,9 @@ export async function activateWorkflowAction(input: unknown): Promise<ActionResu
     .eq("workspace_id", ctx.workspace.id)
     .eq("id", workflowId)
     .select("id");
-  if (error) return internalFailure("Workflow activation failed", error);
+  if (error) return databaseRefusal(error, WORKFLOW_REASONS) ?? internalFailure("Workflow activation failed", error);
   if (!data || data.length === 0) return fail("NOT_FOUND", NOT_FOUND_MESSAGE);
 
-  await logActivity(ctx, "automation.activated", { type: "automation_workflow", id: workflowId }, { from: workflow.status });
   revalidate(ctx, workflowId);
   return ok();
 }
@@ -289,7 +316,6 @@ export async function pauseWorkflowAction(input: unknown): Promise<ActionResult>
   if (error) return internalFailure("Workflow pause failed", error);
   if (!data || data.length === 0) return fail("NOT_FOUND", NOT_FOUND_MESSAGE);
 
-  await logActivity(ctx, "automation.paused", { type: "automation_workflow", id: workflowId }, { from: loaded.row.status });
   revalidate(ctx, workflowId);
   return ok();
 }

@@ -93,6 +93,18 @@ export function rpcErrorToResult<T = never>(
   }) as ActionFailure<T>;
 }
 
+/**
+ * For a table write that a database trigger may refuse with one of the stable codes (plan
+ * limit, closed invitation, …): the failure for that refusal, or null when the error is
+ * something else (the caller then answers with `internalFailure`).
+ */
+export function databaseRefusal<T = never>(
+  error: RpcErrorLike,
+  reasons: Readonly<Record<string, RpcReasonMessage>> = {},
+): ActionFailure<T> | null {
+  return isRpcCode(error.message.trim()) ? rpcErrorToResult<T>(error, reasons) : null;
+}
+
 /** For unexpected table errors: logs the database text and returns a generic `INTERNAL`. */
 export function internalFailure<T = never>(
   event: string,

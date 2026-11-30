@@ -157,7 +157,8 @@ describe("predictDraftAction: guards", () => {
       expect(result.error.code).toBe("RATE_LIMITED");
       expect(result.error.retryAfterSeconds).toBe(42);
     }
-    expect(mocks.rateLimit).toHaveBeenCalledWith("aiGeneration", TEST_IDS.user);
+    // Its own rule: estimates do not use up the allowance of the AI writing features.
+    expect(mocks.rateLimit).toHaveBeenCalledWith("predictDraft", TEST_IDS.user);
     expect(supabase.from).not.toHaveBeenCalled();
   });
 
@@ -248,9 +249,23 @@ describe("predictDraftAction: not enough data", () => {
 });
 
 describe("predictDraftAction: estimate", () => {
+  it("gives a viewer the estimate without storing a row or an audit entry", async () => {
+    signIn("viewer", { social_accounts: ACCOUNT_ROW, prediction_models: { data: activeModelRow() } });
+
+    const result = await predictDraftAction("acme", { ...VALID, publishAt: "2026-07-07T18:30:00Z" });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.data.status !== "ready") throw new Error("expected an estimate");
+    expect(result.data.prediction).toMatchObject({ id: null, socialAccountId: ACCOUNT_ID, modelId: MODEL_ID, isEstimate: true });
+    expect(result.data.prediction.metrics.length).toBeGreaterThan(0);
+    // A role that can only read adds no data to the workspace.
+    expect(mocks.storePredictionResult).not.toHaveBeenCalled();
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
   it("returns a labelled estimate from the active model and stores it", async () => {
     const model = activeModelRow();
-    signIn("viewer", { social_accounts: ACCOUNT_ROW, prediction_models: { data: model } });
+    signIn("contributor", { social_accounts: ACCOUNT_ROW, prediction_models: { data: model } });
 
     const result = await predictDraftAction("acme", { ...VALID, publishAt: "2026-07-07T18:30:00Z" });
 

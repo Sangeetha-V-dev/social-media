@@ -230,6 +230,35 @@ describe("POST /api/webhooks/[platform]", () => {
     expect(db.rows("webhook_events")).toHaveLength(0);
   });
 
+  it("answers 413 from the declared size alone, before the body is read or the signature is checked", async () => {
+    const request = new Request("https://app.example.test/api/webhooks/facebook", {
+      method: "POST",
+      body,
+      headers: { "X-Hub-Signature-256": metaSignature(body), "content-length": "2000001" },
+    });
+    const read = vi.spyOn(request, "text");
+
+    const response = await POST(request, context("facebook"));
+
+    expect(response.status).toBe(413);
+    expect(read).not.toHaveBeenCalled();
+    expect(db.rows("webhook_events")).toHaveLength(0);
+  });
+
+  it("still answers 413 after reading when the declared size was understated", async () => {
+    const huge = "x".repeat(2_000_001);
+    const request = new Request("https://app.example.test/api/webhooks/facebook", {
+      method: "POST",
+      body: huge,
+      headers: { "X-Hub-Signature-256": metaSignature(huge), "content-length": "10" },
+    });
+
+    const response = await POST(request, context("facebook"));
+
+    expect(response.status).toBe(413);
+    expect(db.rows("webhook_events")).toHaveLength(0);
+  });
+
   it("answers 503 when the delivery could not be stored, so the platform sends it again", async () => {
     db.failNext.set("webhook_events:upsert", "connection lost");
 

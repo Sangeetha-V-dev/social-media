@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   createClient: vi.fn(),
+  createPasswordCheckClient: vi.fn(),
+  rateLimit: vi.fn(),
   logActivity: vi.fn(),
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
@@ -12,7 +14,11 @@ vi.mock("@/lib/dal/session", () => ({
   getSession: mocks.getSession,
   requireSession: vi.fn(),
 }));
-vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
+vi.mock("@/lib/supabase/server", () => ({
+  createClient: mocks.createClient,
+  createPasswordCheckClient: mocks.createPasswordCheckClient,
+}));
+vi.mock("@/lib/security/rate-limit", () => ({ rateLimit: mocks.rateLimit }));
 vi.mock("@/lib/audit/log", () => ({ logActivity: mocks.logActivity }));
 vi.mock("@/lib/logger", () => ({ logger: mocks.logger }));
 
@@ -52,6 +58,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.getSession.mockResolvedValue(USER);
   mocks.logActivity.mockResolvedValue(true);
+  mocks.rateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
 });
 
 describe("notification settings schema", () => {
@@ -174,22 +181,30 @@ describe("updateNotificationSettingsAction", () => {
 });
 
 describe("changePasswordSchema", () => {
-  it("accepts a long password typed twice", () => {
-    const input = { password: "correct horse battery", confirmPassword: "correct horse battery" };
+  const current = { currentPassword: "old password 123" };
+
+  it("accepts the current password and a long new password typed twice", () => {
+    const input = { ...current, password: "correct horse battery", confirmPassword: "correct horse battery" };
     expect(changePasswordSchema.safeParse(input).success).toBe(true);
   });
 
   it.each([
-    ["a short password", { password: "short", confirmPassword: "short" }],
-    ["two different passwords", { password: "correct horse battery", confirmPassword: "correct horse" }],
-    ["a missing confirmation", { password: "correct horse battery" }],
+    ["a short password", { ...current, password: "short", confirmPassword: "short" }],
+    ["two different passwords", { ...current, password: "correct horse battery", confirmPassword: "correct horse" }],
+    ["a missing confirmation", { ...current, password: "correct horse battery" }],
+    ["a missing current password", { password: "correct horse battery", confirmPassword: "correct horse battery" }],
+    ["an empty current password", { currentPassword: "", password: "correct horse battery", confirmPassword: "correct horse battery" }],
   ])("refuses %s", (_label, input) => {
     expect(changePasswordSchema.safeParse(input).success).toBe(false);
   });
 });
 
 describe("changePasswordAction", () => {
-  const input = { password: "correct horse battery", confirmPassword: "correct horse battery" };
+  const input = {
+    currentPassword: "old password 123",
+    password: "correct horse battery",
+    confirmPassword: "correct horse battery",
+  };
 
   function authClient(updateError: unknown = null, signOutError: unknown = null) {
     const auth = {
@@ -200,26 +215,116 @@ describe("changePasswordAction", () => {
     return auth;
   }
 
+  /** The separate, session-less client that checks the current password. */
+  function verifier(signInError: unknown = null) {
+    const auth = {
+      signInWithPassword: vi.fn().mockResolvedValue({ data: {}, error: signInError }),
+      signOut: vi.fn().mockResolvedValue({ error: null }),
+    };
+    mocks.createPasswordCheckClient.mockReturnValue({ auth });
+    return auth;
+  }
+
   it("refuses a signed-out caller", async () => {
     mocks.getSession.mockResolvedValue(null);
     const auth = authClient();
+    const check = verifier();
 
     expect(await changePasswordAction(input)).toMatchObject({ error: { code: "UNAUTHENTICATED" } });
+    expect(check.signInWithPassword).not.toHaveBeenCalled();
     expect(auth.updateUser).not.toHaveBeenCalled();
   });
 
   it("refuses invalid input with field errors", async () => {
     const auth = authClient();
+    const check = verifier();
 
-    const result = await changePasswordAction({ password: "correct horse battery", confirmPassword: "x" });
+    const result = await changePasswordAction({ ...input, confirmPassword: "x" });
 
     expect(result).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
     if (!result.ok) expect(result.error.fieldErrors?.confirmPassword).toBeDefined();
+    expect(check.signInWithPassword).not.toHaveBeenCalled();
+    expect(auth.updateUser).not.toHaveBeenCalled();
+    // A form mistake is not a password try and is not counted.
+    expect(mocks.rateLimit).not.toHaveBeenCalled();
+  });
+
+  it("requires the current password", async () => {
+    const auth = authClient();
+    const check = verifier();
+
+    const result = await changePasswordAction({ password: input.password, confirmPassword: input.confirmPassword });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
+    if (!result.ok) expect(result.error.fieldErrors?.currentPassword).toEqual(["Enter your current password"]);
+    expect(check.signInWithPassword).not.toHaveBeenCalled();
+    expect(auth.updateUser).not.toHaveBeenCalled();
+  });
+
+  it("changes nothing when the current password is wrong", async () => {
+    const auth = authClient();
+    const check = verifier({ code: "invalid_credentials", status: 400, name: "AuthApiError", message: "raw provider text" });
+
+    const result = await changePasswordAction(input);
+
+    expect(check.signInWithPassword).toHaveBeenCalledTimes(1);
+    // A failed check opened no session, so there is none to close.
+    expect(check.signOut).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
+    if (!result.ok) {
+      expect(result.error.fieldErrors?.currentPassword).toEqual(["The current password is not correct."]);
+      expect(result.error.message).not.toContain("raw provider text");
+    }
+    expect(auth.updateUser).not.toHaveBeenCalled();
+    expect(auth.signOut).not.toHaveBeenCalled();
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+    // Neither password reaches a log line.
+    const logged = JSON.stringify(mocks.logger.warn.mock.calls);
+    expect(logged).not.toContain(input.currentPassword);
+    expect(logged).not.toContain(input.password);
+  });
+
+  it("checks the password of the session's own email on a client that keeps no session", async () => {
+    const auth = authClient();
+    const check = verifier();
+
+    // An email in the input is ignored: only the verified session says whose password it is.
+    expect(await changePasswordAction({ ...input, email: "victim@example.com" })).toEqual({ ok: true, data: undefined });
+
+    expect(check.signInWithPassword).toHaveBeenCalledWith({ email: USER.email, password: input.currentPassword });
+    // The session of the check is closed again, without touching the caller's cookies.
+    expect(check.signOut).toHaveBeenCalledWith({ scope: "local" });
+    expect(check.signInWithPassword.mock.invocationCallOrder[0]).toBeLessThan(
+      auth.updateUser.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
+  it("is rate limited per user before the password is tried", async () => {
+    const auth = authClient();
+    const check = verifier();
+    mocks.rateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 600 });
+
+    const result = await changePasswordAction(input);
+
+    expect(mocks.rateLimit).toHaveBeenCalledWith("passwordChange", TEST_IDS.user);
+    expect(result).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", retryAfterSeconds: 600 } });
+    expect(check.signInWithPassword).not.toHaveBeenCalled();
+    expect(auth.updateUser).not.toHaveBeenCalled();
+  });
+
+  it("answers CONFLICT for an account without an email address", async () => {
+    mocks.getSession.mockResolvedValue({ ...USER, email: null });
+    const auth = authClient();
+    const check = verifier();
+
+    expect(await changePasswordAction(input)).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+    expect(check.signInWithPassword).not.toHaveBeenCalled();
     expect(auth.updateUser).not.toHaveBeenCalled();
   });
 
   it("changes the password, ends the other sessions and writes an audit entry", async () => {
     const auth = authClient();
+    verifier();
 
     expect(await changePasswordAction(input)).toEqual({ ok: true, data: undefined });
 
@@ -232,9 +337,9 @@ describe("changePasswordAction", () => {
       { other_sessions_ended: true },
     );
     // The password is never logged or audited.
-    expect(JSON.stringify([mocks.logActivity.mock.calls, mocks.logger.warn.mock.calls])).not.toContain(
-      input.password,
-    );
+    const logged = JSON.stringify([mocks.logActivity.mock.calls, mocks.logger.warn.mock.calls]);
+    expect(logged).not.toContain(input.password);
+    expect(logged).not.toContain(input.currentPassword);
   });
 
   it.each([
@@ -245,6 +350,7 @@ describe("changePasswordAction", () => {
     ["unexpected_failure", 500, "INTERNAL"],
   ])("maps the auth error %s", async (code, status, expected) => {
     const auth = authClient({ code, status, name: "AuthApiError", message: "raw provider text" });
+    verifier();
 
     const result = await changePasswordAction(input);
 

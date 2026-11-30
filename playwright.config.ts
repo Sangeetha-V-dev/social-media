@@ -17,6 +17,9 @@ export default defineConfig({
   testDir: "./tests/e2e",
   globalSetup: "./tests/helpers/mock-platform/global-setup.ts",
   fullyParallel: true,
+  // One worker locally: the local Supabase stack, a production build and several
+  // browsers together exhaust a 16 GB machine. Override with --workers=N.
+  workers: process.env.CI ? undefined : 1,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 2 : 0,
   reporter: process.env.CI ? "github" : "list",
@@ -35,7 +38,9 @@ export default defineConfig({
         command: "npm run build && npm run start",
         url: baseURL,
         env: localEnv,
-        reuseExistingServer: !process.env.CI,
+        // Never reuse a server that is already running: a `npm run dev` on the same
+        // port would lack the mock platform and fake AI settings these tests rely on.
+        reuseExistingServer: false,
         timeout: 300_000,
       },
 });

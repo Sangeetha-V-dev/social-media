@@ -9,6 +9,7 @@ import { logActivity } from "@/lib/audit/log";
 import { routes } from "@/lib/constants/routes";
 import { getSession } from "@/lib/dal/session";
 import { authorizeAction } from "@/lib/dal/workspace";
+import { rateLimit } from "@/lib/security/rate-limit";
 import { createClient } from "@/lib/supabase/server";
 import { fail, ok, type ActionResult } from "@/lib/utils/result";
 
@@ -72,6 +73,17 @@ export async function createWorkspaceAction(
 ): Promise<ActionResult<CreateWorkspaceResultDto>> {
   const user = await getSession();
   if (!user) return fail("UNAUTHENTICATED", "Sign in to continue.");
+
+  // A workspace is free to create and every one gets its own plan allowances.
+  const limit = await rateLimit("workspaceCreate", user.id);
+  if (!limit.allowed) {
+    const minutes = Math.max(1, Math.ceil(limit.retryAfterSeconds / 60));
+    return fail(
+      "RATE_LIMITED",
+      `You have created several workspaces in a short time. Try again in about ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`,
+      { retryAfterSeconds: limit.retryAfterSeconds },
+    );
+  }
 
   const parsed = createWorkspaceSchema.safeParse(input);
   if (!parsed.success) return validationFailure(parsed.error);

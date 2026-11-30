@@ -356,6 +356,11 @@ export function createSupabaseAutomationStore(admin: AdminSupabaseClient): Autom
       return data ?? [];
     },
 
+    async deferRun(runId, until) {
+      const { error } = await admin.rpc("defer_automation_run", { p_run_id: runId, p_until: until.toISOString() });
+      check("defer_automation_run", error);
+    },
+
     async claimRuns(batchSize, workerId) {
       const { data, error } = await admin.rpc("claim_automation_runs", { p_batch_size: batchSize, p_worker_id: workerId });
       check("claim_automation_runs", error);
@@ -589,6 +594,20 @@ export function createExecutorDeps(admin: AdminSupabaseClient, deps: AutomationW
     },
 
     async createSuggestion(input) {
+      // Only the newest draft for a target can be approved: an older one that still waits
+      // is closed as `expired` first, exactly as features/ai-replies/worker.ts does.
+      const targetColumn = input.targetType === "comment" ? "comment_id" : "conversation_id";
+      const targetId = input.targetType === "comment" ? input.commentId : input.conversationId;
+      if (targetId) {
+        const { error: closeError } = await admin
+          .from("ai_reply_suggestions")
+          .update({ status: "expired" })
+          .eq("workspace_id", input.workspaceId)
+          .eq(targetColumn, targetId)
+          .eq("status", "pending_approval");
+        check("ai_reply_suggestions.supersede", closeError);
+      }
+
       const { data, error } = await admin
         .from("ai_reply_suggestions")
         .insert({
@@ -622,6 +641,19 @@ export function createExecutorDeps(admin: AdminSupabaseClient, deps: AutomationW
         return false;
       }
       return data === true;
+    },
+
+    async releaseAutoSend(workflowId) {
+      // The same key and window as `reserveAutoSend`. Decremented atomically in the database.
+      const { error } = await admin.rpc("release_rate_limit", {
+        p_key: `automationAutoSend:workflow:${workflowId}`,
+        p_window_seconds: 86_400,
+      });
+      if (error) {
+        logger.error("Auto-send slot could not be given back", { workflowId, code: error.code });
+        return false;
+      }
+      return true;
     },
 
     async sendCommentReply(ctx, account, target: CommentTarget, text) {

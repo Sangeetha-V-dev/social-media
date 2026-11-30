@@ -108,6 +108,28 @@ describe("POST /api/webhooks/meta/data-deletion", () => {
     expect(mocks.deleteMetaUserData).not.toHaveBeenCalled();
   });
 
+  it("answers 413 from the declared size alone, before the body is read", async () => {
+    const request = new Request("https://app.example/api/webhooks/meta/data-deletion", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", "content-length": String(16 * 1024 + 1) },
+      body: "signed_request=x",
+    });
+    const read = vi.spyOn(request, "text");
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(413);
+    expect(read).not.toHaveBeenCalled();
+    expect(mocks.deleteMetaUserData).not.toHaveBeenCalled();
+  });
+
+  it("measures the body in bytes, not characters", async () => {
+    // 6,000 characters of three bytes each: under the limit as characters, over it as bytes.
+    const response = await post(`signed_request=${"€".repeat(6_000)}`);
+    expect(response.status).toBe(413);
+    expect(mocks.deleteMetaUserData).not.toHaveBeenCalled();
+  });
+
   it("answers 503 when no Meta app secret is configured", async () => {
     mocks.env.META_APP_SECRET = undefined;
     mocks.env.INSTAGRAM_APP_SECRET = undefined;

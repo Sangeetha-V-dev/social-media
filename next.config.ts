@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
-// Static security headers. The Content-Security-Policy is added separately
-// (it needs a per-request nonce) — see docs/SECURITY_ARCHITECTURE.md section 9.
+// Static security headers. A Content-Security-Policy is NOT set yet: it needs a
+// per-request nonce and is listed as not implemented in docs/SECURITY_ARCHITECTURE.md.
 const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },

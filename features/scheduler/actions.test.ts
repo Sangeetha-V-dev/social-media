@@ -286,7 +286,7 @@ describe("schedulePostAction", () => {
     expect(supabase.rpc).not.toHaveBeenCalled();
   });
 
-  it("schedules, audits and revalidates the lists", async () => {
+  it("schedules through the database function (which audits) and revalidates the lists", async () => {
     const supabase = fakeSupabase({}, rpcs());
     actAs("editor", supabase);
     const result = await schedulePostAction(input());
@@ -298,12 +298,8 @@ describe("schedulePostAction", () => {
       p_scheduled_at: "2026-12-01T09:30:00.000Z",
       p_timezone: "Europe/London",
     });
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      expect.anything(),
-      "post.scheduled",
-      { type: "post", id: POST },
-      expect.objectContaining({ scheduled_at: "2026-12-01T09:30:00.000Z", timezone: "Europe/London", utc_offset: "UTC+00:00" }),
-    );
+    // `post.scheduled` is written by schedule_post in the same transaction, not a second time here.
+    expect(mocks.logActivity).not.toHaveBeenCalled();
     expect(mocks.revalidatePath).toHaveBeenCalledWith("/w/acme/calendar");
     expect(mocks.schedulePublishRun).not.toHaveBeenCalled();
   });
@@ -340,7 +336,8 @@ describe("reschedulePostAction", () => {
       p_scheduled_at: "2026-12-05T14:00:00.000Z",
       p_timezone: "Europe/London",
     });
-    expect(mocks.logActivity).toHaveBeenCalledWith(expect.anything(), "post.rescheduled", { type: "post", id: POST }, expect.anything());
+    // `post.rescheduled` is written by reschedule_post itself.
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it("refuses a post that is not scheduled", async () => {
@@ -373,13 +370,14 @@ describe("cancelScheduledPostAction", () => {
     expect(supabase.rpc).not.toHaveBeenCalled();
   });
 
-  it("cancels and audits", async () => {
+  it("cancels through the database function, which audits", async () => {
     mocks.loadPostRow.mockResolvedValue(post("scheduled"));
     const supabase = fakeSupabase({}, rpcs());
     actAs("editor", supabase);
     expect(await cancelScheduledPostAction(cancelInput)).toEqual({ ok: true, data: undefined });
     expect(supabase.rpc).toHaveBeenCalledWith("cancel_scheduled_post", { p_post_id: POST });
-    expect(mocks.logActivity).toHaveBeenCalledWith(expect.anything(), "post.schedule_cancelled", { type: "post", id: POST }, expect.anything());
+    // `post.schedule_cancelled` is written by cancel_scheduled_post itself.
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it("answers CONFLICT while the post is being published", async () => {

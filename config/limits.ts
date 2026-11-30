@@ -24,7 +24,22 @@ export const RATE_LIMITS = {
   postWrite: { max: 60, windowSeconds: MINUTE, scope: "user" },
   oauthConnectStart: { max: 10, windowSeconds: HOUR, scope: "user" },
   teamInvitation: { max: 20, windowSeconds: HOUR, scope: "workspace" },
+  /** Next to `teamInvitation`: one admin of several workspaces cannot multiply the allowance. */
+  teamInvitationByUser: { max: 30, windowSeconds: HOUR, scope: "user" },
+  /** Tries of an invitation link (each one looks a token up). */
+  invitationAccept: { max: 10, windowSeconds: 10 * MINUTE, scope: "user" },
+  workspaceCreate: { max: 5, windowSeconds: HOUR, scope: "user" },
+  /** Tries of the current password in "Change password" (each one is a sign-in attempt). */
+  passwordChange: { max: 5, windowSeconds: 15 * MINUTE, scope: "user" },
+  /** Saving the Pages or channels chosen after an OAuth round trip (each one calls the platform). */
+  accountSelection: { max: 20, windowSeconds: HOUR, scope: "user" },
   engagementReply: { max: 30, windowSeconds: MINUTE, scope: "user" },
+  /** Assigning and changing the status of comments and conversations (local writes). */
+  engagementTriage: { max: 120, windowSeconds: MINUTE, scope: "user" },
+  /** Creating, changing and activating automation workflows. */
+  automationWrite: { max: 30, windowSeconds: MINUTE, scope: "user" },
+  /** Draft estimates. Its own counter, so estimates do not use up the AI writing allowance. */
+  predictDraft: { max: 30, windowSeconds: MINUTE, scope: "user" },
   dataExport: { max: 5, windowSeconds: HOUR, scope: "user" },
 } as const satisfies Record<string, RateLimitRule>;
 

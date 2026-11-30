@@ -53,6 +53,11 @@ export type UpdateNotificationSettingsInput = z.input<typeof updateNotificationS
 
 export const changePasswordSchema = z
   .object({
+    /** Checked against the account before anything changes. Never stored or logged. */
+    currentPassword: z
+      .string("Enter your current password")
+      .min(1, "Enter your current password")
+      .max(200, "Enter your current password"),
     password: passwordSchema,
     confirmPassword: z.string("Enter the new password again"),
   })

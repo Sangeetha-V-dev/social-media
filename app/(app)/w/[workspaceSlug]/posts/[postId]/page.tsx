@@ -53,6 +53,7 @@ export default async function PostPage({ params }: PageProps<"/w/[workspaceSlug]
           <PostActions
             workspaceSlug={ctx.workspace.slug}
             postId={post.id}
+            updatedAt={post.updatedAt}
             permissions={permissions}
             showSubmit={mustSubmitForApproval(ctx.role) || ctx.workspace.approvalRequired}
           />

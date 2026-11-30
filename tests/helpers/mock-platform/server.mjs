@@ -489,6 +489,10 @@ export function startMockPlatform(options = {}) {
           expires_in: longLived ? 5_183_944 : 3600,
         });
       }
+      if (path === "/graph.facebook.com/me") {
+        // The login's app-scoped user id, stored for Meta data-deletion requests. Fake id.
+        return json(200, { id: `77${String(seed ?? "0").replace(/\D/g, "") || "0"}` });
+      }
       if (path === "/graph.facebook.com/me/permissions") {
         return json(200, { data: FACEBOOK_SCOPES.map((permission) => ({ permission, status: "granted" })) });
       }

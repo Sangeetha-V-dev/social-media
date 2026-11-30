@@ -2,7 +2,7 @@
 
 > **Start here.** This is the master document. It summarises the research, the final decisions, and where to find every detail.
 > Research date: **2026-11-28**. Framework versions, plan limits, prices and platform rules were read from official documentation on that date. They change: re-check the linked page before relying on a number.
-> Status: planning only. No application code has been written. The SQL and TypeScript in these documents are designs that Phase 1–3 turn into tested code.
+> Status (2026-11-30): **built, not deployed.** The application code for phases 1 to 11 exists and is tested against the local Supabase stack, a mock platform server and a fake AI provider. Nothing is deployed; no real social platform and no real AI provider has been called; the hosted Supabase project has no schema. The documents were first written as a plan and were corrected on 2026-11-30 to match the code. Where the code and a document still disagree, the code is right and the document must be fixed. Per-phase state: `PROGRESS.md`. Per-module state: `PROJECT_REQUIREMENTS.md` section 5.0. What a first deployment needs: `DEPLOYMENT_GUIDE.md` section 9.1.
 
 ## 1. What SocialFlow AI is
 
@@ -24,8 +24,9 @@ An all-in-one social media management SaaS. A team connects its social accounts 
 | 10 | `DEVELOPMENT_ROADMAP.md` | 12 phases with tasks and acceptance criteria |
 | 11 | `TESTING_STRATEGY.md` | What is tested, how, and the release gate |
 | 12 | `DEPLOYMENT_GUIDE.md` | Local setup, Supabase, Vercel, cron, rollback |
+| — | `PROGRESS.md` | What is built, verified, open or blocked, per phase |
 
-Also at the repository root: `CLAUDE.md` (rules for Claude Code sessions) and `.env.example`. In `.claude/`: three skills and three review agents.
+Also at the repository root: `CLAUDE.md` (rules for Claude Code sessions), `README.md` and `.env.example`. In `.claude/`: three project skills and three review agents, plus the general-purpose skills and agent listed in `CLAUDE.md`.
 
 If two documents disagree, the more specific one wins (for example `DATABASE_SCHEMA.md` for a column), and the disagreement must be fixed in the same pull request.
 
@@ -35,7 +36,7 @@ If two documents disagree, the more specific one wins (for example `DATABASE_SCH
 
 | Finding | Effect on the design |
 |---|---|
-| Next.js is at 16.4. `middleware.ts` is now **`proxy.ts`** and runs on Node.js only. | Session refresh lives in `src/proxy.ts`. Old middleware examples must not be copied. |
+| Next.js is at 16.4. `middleware.ts` is now **`proxy.ts`** and runs on Node.js only. | Session refresh lives in `proxy.ts` at the repository root. Old middleware examples must not be copied. |
 | Next.js 16.4.5 fixed a high-severity **cross-tenant cache disclosure**. | Pin 16.4.5 or later. Never use `'use cache'` on workspace data. |
 | Cache Components is the default for new apps; nothing is cached implicitly; request APIs are async. | Runtime data sits in `<Suspense>`; `cookies()`, `params` and friends are awaited. |
 | Next.js docs: Server Actions are public POST endpoints; layouts and the proxy are not security boundaries. | Every action and handler checks session, permission and input itself, through a Data Access Layer. |
@@ -69,7 +70,9 @@ No platform except Facebook Pages and YouTube offers native scheduling, so Socia
 
 ### 3.3 What could not be verified
 
-These are marked UNVERIFIED in the documents and must be checked when the related adapter is built: most Reddit details (official pages blocked automated reading), LinkedIn Videos API flow and PKCE support, Pinterest multi-image pins and analytics scopes, Facebook Page polls, the exact Meta deauthorize payload, and explicit "no DM API" statements for LinkedIn and YouTube. Instagram's publishing limit is stated as both 50 and 100 per 24 hours in Meta's own pages, so the app reads the limit endpoint at run time.
+The four Tier 1 adapters (Facebook Pages, Instagram, LinkedIn member, YouTube) are now built. What that work found against the official documentation, and what is still UNVERIFIED because it needs a real platform app, is recorded in `SOCIAL_API_INTEGRATIONS.md`. No adapter exists for the other six platforms in the table above; their rows are research only.
+
+The original list, marked UNVERIFIED in the documents, to be checked when the related adapter is built: most Reddit details (official pages blocked automated reading), LinkedIn Videos API flow and PKCE support, Pinterest multi-image pins and analytics scopes, Facebook Page polls, the exact Meta deauthorize payload, and explicit "no DM API" statements for LinkedIn and YouTube. Instagram's publishing limit is stated as both 50 and 100 per 24 hours in Meta's own pages, so the app reads the limit endpoint at run time.
 
 ## 4. Final technology architecture
 
@@ -101,27 +104,31 @@ Next.js 16 on Vercel ───────────────────�
 | AI | Server-side provider adapter; credits and rate limits; human approval for public replies and messages. |
 | Predictions | Baseline statistical model in TypeScript on the workspace's own data; measured on held-out data; "not enough data" instead of guesses. |
 | UI | In-house Tailwind components and SVG charts; light and dark themes through tokens. |
-| Rate limiting | Vercel WAF + Supabase Auth limits + a Postgres counter. No Redis. |
+| Rate limiting | Vercel WAF + Supabase Auth limits + a Postgres counter. No Redis. Built: the Postgres counter. The WAF rules are not configured (nothing is deployed). |
 
 The reasons and the alternatives considered are in the decision log (`PROJECT_ARCHITECTURE.md`, section 14).
 
 ## 5. Folder structure (summary)
 
+There is no `src/` directory: the code folders are at the repository root.
+
 ```
 socialflow-ai/
-├── src/
-│   ├── proxy.ts
-│   ├── app/            (marketing)/  (auth)/  auth/  (app)/w/[workspaceSlug]/…  api/{social,webhooks,cron,exports}
-│   ├── components/     ui/  layout/  forms/  charts/  shared/
-│   ├── features/       <module>/{components, actions.ts, queries.ts, schemas.ts, types.ts, worker.ts}
-│   ├── lib/            supabase/  dal/  social/  ai/  prediction/  security/  notifications/  audit/  utils/
-│   ├── config/  hooks/  types/
-├── supabase/           migrations/  tests/  templates/  seed.sql  config.toml
+├── proxy.ts  instrumentation.ts
+├── app/                (marketing)/  (auth)/  auth/  (app)/w/[workspaceSlug]/…  api/{social,webhooks,cron,exports,health}  dev/
+├── components/         ui/  layout/  forms/  charts/  shared/
+├── features/           <module>/{components, actions.ts, queries.ts, schemas.ts, types.ts, worker.ts}
+├── lib/                supabase/  dal/  social/  ai/  prediction/  automations/  security/  notifications/  audit/  cron/  constants/  validations/  utils/
+├── config/  hooks/ (empty)  types/
+├── supabase/           migrations/  tests/  templates/  seed.sql  config.jsonc
 ├── tests/              e2e/  integration/  fixtures/  helpers/
 ├── docs/               this blueprint
 ├── .claude/            skills/  agents/
-└── CLAUDE.md  .env.example  next.config.ts  eslint.config.mjs  postcss.config.mjs  vercel.json
+└── CLAUDE.md  .env.example  next.config.ts  eslint.config.mjs  vercel.json
+    vitest.config.mts  vitest.integration.config.mts  playwright.config.ts
 ```
+
+Tailwind is wired through `@tailwindcss/turbopack` in `next.config.ts`; there is no `postcss.config.mjs`.
 
 Complete tree, responsibilities and import rules: `PROJECT_FOLDER_STRUCTURE.md`.
 
@@ -133,7 +140,7 @@ Complete tree, responsibilities and import rules: `PROJECT_FOLDER_STRUCTURE.md`.
 - Insight: `analytics_snapshots` (daily rows) → `prediction_models` → `prediction_results`.
 - Governance: `workspace_members`, `activity_logs` (append-only), `notifications`, `subscription_plans`, `usage_counters`.
 - RLS on every table. Four server-only tables have no policies at all.
-- Critical state changes go through database functions; schema changes go through versioned migrations (15 planned).
+- Critical state changes go through database functions; schema changes go through versioned migrations. As built: 17 migrations in `supabase/migrations/` (15 were planned; a retention-cleanup migration and `20261130100100_followups.sql` were added), creating 29 tables in `public` and `private.job_heartbeats`. They are applied only to the local stack; the hosted project has no schema.
 
 Detail: `DATABASE_SCHEMA.md`.
 
@@ -153,6 +160,8 @@ Detail: `DATABASE_SCHEMA.md`.
 | 10 | Automation workflows |
 | 11 | Analytics and prediction engine |
 | 12 | Testing, hardening, production launch |
+
+State on 2026-11-30: phases 1 to 11 are built and tested locally, each with open items listed in `PROGRESS.md`; phase 12 (regression on a release commit, security review, production setup) is open and its deployment part is blocked on approval, real platform apps and credentials, and an AI provider key. The acceptance criteria are marked one by one in `DEVELOPMENT_ROADMAP.md`.
 
 After launch: more platforms by tier, billing provider, MFA enforcement, better prediction models.
 

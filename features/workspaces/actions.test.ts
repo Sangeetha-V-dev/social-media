@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   authorizeAction: vi.fn(),
   createClient: vi.fn(),
   logActivity: vi.fn(),
+  rateLimit: vi.fn(),
   revalidatePath: vi.fn(),
   redirect: vi.fn(),
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -17,6 +18,7 @@ vi.mock("@/lib/dal/session", () => ({ getSession: mocks.getSession }));
 vi.mock("@/lib/dal/workspace", () => ({ authorizeAction: mocks.authorizeAction }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
 vi.mock("@/lib/audit/log", () => ({ logActivity: mocks.logActivity }));
+vi.mock("@/lib/security/rate-limit", () => ({ rateLimit: mocks.rateLimit }));
 vi.mock("@/lib/logger", () => ({ logger: mocks.logger }));
 
 import type { Role } from "@/lib/dal/permissions";
@@ -70,6 +72,7 @@ beforeEach(() => {
   mocks.getSession.mockResolvedValue(USER);
   mocks.authorizeAction.mockImplementation(authorizeWith(state));
   mocks.logActivity.mockResolvedValue(true);
+  mocks.rateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
   mocks.redirect.mockImplementation((url: string) => {
     throw new RedirectSignal(url);
   });
@@ -83,6 +86,21 @@ describe("createWorkspaceAction", () => {
     const result = await createWorkspaceAction(input);
     expect(result).toMatchObject({ ok: false, error: { code: "UNAUTHENTICATED" } });
     expect(mocks.createClient).not.toHaveBeenCalled();
+    expect(mocks.rateLimit).not.toHaveBeenCalled();
+  });
+
+  it("is rate limited per user before the database function is called", async () => {
+    const supabase = fakeSupabase({}, { create_workspace: { data: workspaceRow } });
+    mocks.createClient.mockResolvedValue(supabase.client);
+    mocks.rateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 1500 });
+
+    const result = await createWorkspaceAction(input);
+
+    expect(mocks.rateLimit).toHaveBeenCalledWith("workspaceCreate", TEST_IDS.user);
+    expect(result).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", retryAfterSeconds: 1500 } });
+    if (!result.ok) expect(result.error.message).toContain("25 minutes");
+    expect(supabase.rpc).not.toHaveBeenCalled();
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it.each([

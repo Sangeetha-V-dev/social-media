@@ -12,11 +12,15 @@ import { PASSWORD_MIN_LENGTH } from "@/config/limits";
 
 import { changePasswordAction } from "../actions";
 
-type FieldErrors = { password?: string; confirmPassword?: string };
+type FieldErrors = { currentPassword?: string; password?: string; confirmPassword?: string };
 
-/** New password for the signed-in user. Other devices are signed out when it is saved. */
+/**
+ * New password for the signed-in user. The current password is asked for and checked on the
+ * server first. Other devices are signed out when the new one is saved.
+ */
 export function ChangePasswordForm() {
   const toast = useToast();
+  const [currentPassword, setCurrentPassword] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
@@ -33,9 +37,10 @@ export function ChangePasswordForm() {
     setFormError(null);
 
     startTransition(async () => {
-      const result = await changePasswordAction({ password, confirmPassword });
+      const result = await changePasswordAction({ currentPassword, password, confirmPassword });
       if (result.ok) {
         setFieldErrors({});
+        setCurrentPassword("");
         setPassword("");
         setConfirmPassword("");
         toast.success("Password changed. Other devices were signed out.");
@@ -43,11 +48,12 @@ export function ChangePasswordForm() {
       }
       const errors = result.error.fieldErrors ?? {};
       const next: FieldErrors = {
+        currentPassword: errors.currentPassword?.[0],
         password: errors.password?.[0],
         confirmPassword: errors.confirmPassword?.[0],
       };
       setFieldErrors(next);
-      if (!next.password && !next.confirmPassword) setFormError(result.error.message);
+      if (!next.currentPassword && !next.password && !next.confirmPassword) setFormError(result.error.message);
     });
   }
 
@@ -59,6 +65,16 @@ export function ChangePasswordForm() {
         </CardHeader>
         <CardContent className="flex flex-col gap-5">
           <FormError ref={errorRef} message={formError} />
+          <Field label="Current password" required error={fieldErrors.currentPassword}>
+            <Input
+              name="currentPassword"
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+              disabled={isPending}
+            />
+          </Field>
           <Field
             label="New password"
             required

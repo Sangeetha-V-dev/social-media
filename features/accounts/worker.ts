@@ -384,9 +384,14 @@ export type DeleteMetaUserDataResult = {
  * The account row stays (`disconnected`), because the workspace's own posts point at it, and
  * its pending publishing jobs are cancelled.
  *
- * Accounts are matched by the platform's own id (an Instagram professional account) or by
- * `metadata.metaUserId`, the login's app-scoped id recorded when the account was connected.
- * Pages connected before that id was recorded are not matched.
+ * Accounts are matched in two ways, and only these two:
+ * - an Instagram account whose own id (`external_account_id`) is the signed user id: with
+ *   Instagram Login the user IS the professional account;
+ * - an account of either platform whose `metadata.metaUserId` is the signed user id: the
+ *   login's app-scoped id recorded when the account was connected.
+ * A Facebook Page is never matched by its own id: a Page id and a user id are different
+ * id spaces, and a request for user N must not delete the data of a Page that happens to
+ * have the id N. Pages connected before the login id was recorded are not matched.
  *
  * Throws when something could not be deleted, so the caller gives no confirmation. Running
  * it again for the same user is safe.
@@ -401,7 +406,7 @@ export async function deleteMetaUserData(
   const columns = "id, workspace_id, platform";
 
   const [byAccountId, byLoginId] = await Promise.all([
-    admin.from("social_accounts").select(columns).in("platform", META_PLATFORMS).eq("external_account_id", input.userId),
+    admin.from("social_accounts").select(columns).eq("platform", "instagram").eq("external_account_id", input.userId),
     admin
       .from("social_accounts")
       .select(columns)

@@ -17,6 +17,8 @@ import { RejectPostDialog } from "./reject-post-dialog";
 export type PostActionsProps = {
   workspaceSlug: string;
   postId: string;
+  /** `updatedAt` of the post as this page shows it: the version an approval or rejection is about. */
+  updatedAt: string;
   permissions: PostPermissionsDto;
   /** Show "Submit for approval" on a draft (see the composer's `showSubmit`). */
   showSubmit: boolean;
@@ -25,7 +27,7 @@ export type PostActionsProps = {
 type Pending = "submit" | "approve" | "duplicate" | "delete" | null;
 
 /** Buttons of the post detail page. Only the ones the role may use are rendered. */
-export function PostActions({ workspaceSlug, postId, permissions, showSubmit }: PostActionsProps) {
+export function PostActions({ workspaceSlug, postId, updatedAt, permissions, showSubmit }: PostActionsProps) {
   const router = useRouter();
   const toast = useToast();
   const workspaceRoutes = routes.workspace(workspaceSlug);
@@ -56,7 +58,7 @@ export function PostActions({ workspaceSlug, postId, permissions, showSubmit }: 
 
   const approve = () =>
     run("approve", async () => {
-      const result = await approvePostAction({ workspaceSlug, postId });
+      const result = await approvePostAction({ workspaceSlug, postId, expectedUpdatedAt: updatedAt });
       if (!result.ok) return result.error.message;
       toast.success("Post approved");
       router.refresh();
@@ -128,6 +130,7 @@ export function PostActions({ workspaceSlug, postId, permissions, showSubmit }: 
         onClose={() => setRejecting(false)}
         workspaceSlug={workspaceSlug}
         postId={postId}
+        getExpectedUpdatedAt={() => updatedAt}
         onRejected={() => {
           setRejecting(false);
           toast.success("Post sent back", "The author has been told what to change.");

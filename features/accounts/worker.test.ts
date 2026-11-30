@@ -728,8 +728,10 @@ describe("deleteMetaUserData", () => {
     const result = await deleteMetaUserData({ userId: "17840000000000001", confirmationCode: "abc123" }, { admin: admin.client });
 
     expect(result).toEqual({ accounts: 2, deletedRows: 0 });
+    // By its own id only an Instagram account is matched: there the user IS the account.
     const lookup = admin.statements[0];
-    expect(has(lookup, "in", "platform", ["facebook", "instagram"])).toBe(true);
+    expect(has(lookup, "eq", "platform", "instagram")).toBe(true);
+    expect(has(lookup, "in", "platform", ["facebook", "instagram"])).toBe(false);
     expect(has(lookup, "eq", "external_account_id", "17840000000000001")).toBe(true);
     expect(mocks.deleteCredentials).toHaveBeenCalledWith({ socialAccountId: ACCOUNT, workspaceId: WORKSPACE }, expect.anything());
     expect(mocks.deleteCredentials).toHaveBeenCalledWith(
@@ -758,6 +760,25 @@ describe("deleteMetaUserData", () => {
     expect(mocks.deleteCredentials).toHaveBeenCalledWith({ socialAccountId: ACCOUNT, workspaceId: WORKSPACE }, expect.anything());
   });
 
+  it("never matches a Facebook Page by its own id: a Page id is not a user id", async () => {
+    // A Page whose external_account_id equals the signed user id exists, but the only lookup
+    // by that id is limited to Instagram, and no account recorded this login id.
+    const admin = fakeAdmin({ social_accounts: [{ data: [] }, { data: [] }] });
+
+    const result = await deleteMetaUserData({ userId: "123456789", confirmationCode: "abc123" }, { admin: admin.client });
+
+    expect(result).toEqual({ accounts: 0, deletedRows: 0 });
+    const lookups = admin.statements.filter((item) => item.table === "social_accounts");
+    expect(lookups).toHaveLength(2);
+    const byAccountId = lookups.filter((item) => has(item, "eq", "external_account_id", "123456789"));
+    expect(byAccountId).toHaveLength(1);
+    expect(has(byAccountId[0], "eq", "platform", "instagram")).toBe(true);
+    // The other lookup reaches Facebook rows only through the recorded login id.
+    expect(has(lookups[1], "filter", "metadata->>metaUserId", "eq", "123456789")).toBe(true);
+    expect(has(lookups[1], "eq", "external_account_id", "123456789")).toBe(false);
+    expect(mocks.deleteCredentials).not.toHaveBeenCalled();
+  });
+
   it("deletes the comments, conversations, analytics and webhook payloads fetched for each account, in its own workspace", async () => {
     const rows = [
       { id: ACCOUNT, workspace_id: WORKSPACE, platform: "facebook" },
@@ -765,7 +786,8 @@ describe("deleteMetaUserData", () => {
     ];
     const counted = (count: number) => [{ count } as unknown as Result];
     const admin = fakeAdmin({
-      social_accounts: [{ data: rows }, { data: [] }, {}],
+      // Both through the login id recorded when they were connected.
+      social_accounts: [{ data: [] }, { data: rows }, {}],
       comments: counted(7),
       conversations: counted(2),
       analytics_snapshots: counted(30),

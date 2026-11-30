@@ -1,6 +1,7 @@
 import "server-only";
 
 import { createServerClient } from "@supabase/ssr";
+import { createClient as createPlainClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import { connection } from "next/server";
 
@@ -42,3 +43,20 @@ export async function createClient() {
 }
 
 export type ServerSupabaseClient = Awaited<ReturnType<typeof createClient>>;
+
+/**
+ * A client with the publishable key and NO session storage: it reads no cookie and writes
+ * none. Only for checking a password with `signInWithPassword` (re-authentication before a
+ * password change), so the caller's own session cookies are not replaced by the check.
+ * The session such a check creates must be signed out by the caller (`scope: "local"`).
+ * Never use it for data: it carries no user, so Row Level Security shows it nothing.
+ */
+export function createPasswordCheckClient() {
+  return createPlainClient<Database>(
+    clientEnv.NEXT_PUBLIC_SUPABASE_URL,
+    clientEnv.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
+    {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    },
+  );
+}

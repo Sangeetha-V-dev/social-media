@@ -44,7 +44,7 @@ insert into tests.table_registry (table_name, kind, ws_col, upd_col, can_delete)
   ('workspaces',                 'tenant', 'id',           'name',         false),
   ('workspace_members',          'tenant', 'workspace_id', null,           true),
   ('workspace_invitations',      'tenant', 'workspace_id', 'status',       true),
-  ('social_accounts',            'tenant', 'workspace_id', 'display_name', true),
+  ('social_accounts',            'tenant', 'workspace_id', 'display_name', false),
   ('media_assets',               'tenant', 'workspace_id', 'alt_text',     true),
   ('posts',                      'tenant', 'workspace_id', 'title',        true),
   ('post_variants',              'tenant', 'workspace_id', 'content',      true),
@@ -253,6 +253,13 @@ declare
 begin
   delete from tests.fixtures;
   select sp.id into v_plan from public.subscription_plans sp where sp.code = 'free';
+  -- The fixture workspaces have five members, one pending invitation and one
+  -- active workflow each. Room is made in the plan (inside the test's own
+  -- transaction) so the seat and automation limits do not refuse ordinary
+  -- writes; the tests of those limits set the numbers themselves.
+  update public.subscription_plans
+  set limits = limits || '{"max_members": 25, "max_automations": 5}'::jsonb
+  where code = 'free';
 
   perform tests.create_user('outsider');
   perform tests.create_user('unverified', false);

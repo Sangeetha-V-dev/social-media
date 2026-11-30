@@ -2,7 +2,7 @@
 
 Multi-tenant social media management SaaS: connect accounts, compose, schedule, publish, comments, inbox, AI writing help, automations, analytics, predictions.
 
-The full blueprint is in `docs/`. **This project has no `src/` directory**: the docs were written before that decision, so read every `src/x` path in them as `x` at the repository root. Start with `docs/PROJECT_CREATION_BLUEPRINT.md`. Before working on an area, read its document:
+The full blueprint is in `docs/`. **This project has no `src/` directory**: `app/`, `components/`, `features/`, `lib/`, `config/` and `types/` sit at the repository root. `docs/PROGRESS.md` records what is built. Start with `docs/PROJECT_CREATION_BLUEPRINT.md`. Before working on an area, read its document:
 
 | Working on | Read |
 |---|---|
@@ -32,12 +32,13 @@ npm run build              # production build
 npm run lint               # eslint  (there is no `next lint`)
 npm run typecheck          # next typegen && tsc --noEmit
 npm run test               # Vitest unit + component tests
-npm run test:integration   # needs `npx supabase start`
+npm run test:integration   # needs `npx supabase start` (local stack + mock platform server)
 npm run test:db            # pgTAP via `supabase test db`
-npm run test:e2e           # Playwright
+npm run test:e2e           # Playwright; builds the app first, needs `npx supabase start`. Use `-- --workers=1` on a machine with limited memory
 npm run check              # lint + typecheck + test + build  (run before every commit)
 
 npx supabase start                    # local database, auth, storage, mail (Docker)
+npm run env:local                     # write .env.development.local from the running local stack
 npx supabase migration new <name>     # create a migration
 npm run db:reset                      # apply all migrations + seed locally
 npm run db:types                      # regenerate types/database.types.ts
@@ -52,7 +53,7 @@ features/<x>/   components/  actions.ts  queries.ts  schemas.ts  types.ts  worke
 lib/            supabase/  dal/  social/  ai/  prediction/  security/  notifications/  audit/  utils/
 config/         env.ts (Zod-validated), site.ts, platforms.ts, limits.ts
 types/          database.types.ts (generated — never edit by hand)
-supabase/           migrations/  tests/  seed.sql  config.toml
+supabase/           migrations/  tests/  seed.sql  config.jsonc
 ```
 
 - Workspace pages live under `app/(app)/w/[workspaceSlug]/`.

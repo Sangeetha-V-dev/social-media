@@ -37,7 +37,7 @@ import {
   normalizeFolder,
   uploadMethodFor,
 } from "./upload-rules";
-import { adjustStorageUsage, removeStoredObject } from "./worker";
+import { adjustStorageUsage, finalizeUpload, markUploadFailed, removeStoredObject } from "./worker";
 
 /**
  * Media Server Actions (docs/API_DOCUMENTATION.md 4.5). Every one is a public endpoint:
@@ -48,6 +48,11 @@ import { adjustStorageUsage, removeStoredObject } from "./worker";
  *   2. The browser sends the file straight to Supabase Storage (signed URL, or the resumable
  *      protocol with the user session for files above 6 MB).
  *   3. `completeUploadAction` reads what Storage really holds and only then marks the row ready.
+ *
+ * The database holds the same line: a user session cannot write `status`, `size_bytes`,
+ * `mime_type` or `kind` of a row, and Storage accepts an object only at the path of a row the
+ * caller reserved. Step 3 therefore writes through `features/media/worker.ts`, with the
+ * workspace id of the verified membership.
  */
 
 type Failure<T> = Extract<ActionResult<T>, { ok: false }>;
@@ -132,11 +137,7 @@ export async function createUploadAction(input: CreateUploadInput): Promise<Acti
   if (method === "signed") {
     const { data, error } = await ctx.supabase.storage.from(MEDIA_BUCKET).createSignedUploadUrl(path);
     if (error || !data) {
-      await ctx.supabase
-        .from("media_assets")
-        .update({ status: "failed" })
-        .eq("id", assetId)
-        .eq("workspace_id", ctx.workspace.id);
+      await markUploadFailed(ctx.workspace.id, assetId);
       return internalFailure("Signed upload URL could not be created", { message: error?.message });
     }
     signedUploadToken = data.token;
@@ -185,11 +186,7 @@ export async function completeUploadAction(input: CompleteUploadInput): Promise<
 
   async function refuse<T>(result: Failure<T>): Promise<Failure<T>> {
     await removeStoredObject(ctx.workspace.id, row!.storage_path);
-    await ctx.supabase
-      .from("media_assets")
-      .update({ status: "failed" })
-      .eq("id", row!.id)
-      .eq("workspace_id", ctx.workspace.id);
+    await markUploadFailed(ctx.workspace.id, row!.id);
     return result;
   }
 
@@ -198,30 +195,25 @@ export async function completeUploadAction(input: CompleteUploadInput): Promise<
   const storage = await assertWithinLimit(ctx, "storage_bytes", realSize);
   if (!storage.ok) return refuse(storage);
 
-  const { data: updated, error: updateError } = await ctx.supabase
-    .from("media_assets")
-    .update({
-      size_bytes: realSize,
-      mime_type: realType,
-      kind: check.kind,
-      width: parsed.data.width ?? null,
-      height: parsed.data.height ?? null,
-      duration_ms: check.kind === "video" ? (parsed.data.durationMs ?? null) : null,
-      status: "ready",
-    })
-    .eq("id", row.id)
-    .eq("workspace_id", ctx.workspace.id)
-    .eq("status", "uploading")
-    .select(MEDIA_COLUMNS)
-    .maybeSingle();
-  if (updateError) return internalFailure("Media asset could not be finalised", updateError);
+  // `row.id` was read above with the workspace of the verified membership, and the caller may
+  // finish this upload (`canChangeAsset`). The write itself needs the secret key.
+  const finalized = await finalizeUpload(ctx.workspace.id, row.id, {
+    sizeBytes: realSize,
+    mimeType: realType,
+    kind: check.kind,
+    width: parsed.data.width ?? null,
+    height: parsed.data.height ?? null,
+    durationMs: parsed.data.durationMs ?? null,
+  });
+  if (finalized.status === "error") return fail("INTERNAL", "Something went wrong on our side. Try again in a moment.");
 
-  if (!updated) {
+  if (finalized.status === "not_uploading") {
     // Another request finished this upload first; the usage was counted there.
     const { data: current } = await findAsset(ctx, row.id);
     const dto = current ? await toDto(ctx, current) : null;
     return dto ? ok(dto) : fail("CONFLICT", "This upload could not be finished. Reload and try again.");
   }
+  const updated = finalized.row;
 
   await adjustStorageUsage(ctx.workspace.id, realSize);
   await logActivity(

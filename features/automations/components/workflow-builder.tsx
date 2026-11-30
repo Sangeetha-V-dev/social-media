@@ -265,7 +265,16 @@ export function WorkflowBuilder({ workspaceSlug, options, workflow }: WorkflowBu
       }
 
       if (workflow) {
-        toast.success("Workflow saved");
+        // The database switches sending without approval off when the steps change.
+        const autoSendSwitchedOff = workflow.autoSendEnabled && "autoSend" in result.data && !result.data.autoSend.enabled;
+        if (autoSendSwitchedOff) {
+          toast.success(
+            "Workflow saved",
+            "Sending without approval was switched off because the steps changed. Turn it on again if the new steps should send directly.",
+          );
+        } else {
+          toast.success("Workflow saved");
+        }
         router.refresh();
       } else if ("workflowId" in result.data) {
         toast.success("Workflow saved as a draft", "Test it, then activate it when it does what you want.");

@@ -331,7 +331,14 @@ export function PostComposer({
       errorRef.current?.focus();
       return;
     }
-    const result = await approvePostAction({ workspaceSlug, postId: saved.postId });
+    // The version this editor just saved (or loaded): the one the reviewer is looking at.
+    const expectedUpdatedAt = updatedAtRef.current;
+    if (!expectedUpdatedAt) {
+      setBusy(null);
+      showFailure("Reload the page and review the post again.");
+      return;
+    }
+    const result = await approvePostAction({ workspaceSlug, postId: saved.postId, expectedUpdatedAt });
     setBusy(null);
     if (!result.ok) {
       showFailure(result.error.message);
@@ -651,6 +658,7 @@ export function PostComposer({
           onClose={() => setRejecting(false)}
           workspaceSlug={workspaceSlug}
           postId={postId}
+          getExpectedUpdatedAt={() => updatedAtRef.current}
           onRejected={() => {
             setRejecting(false);
             toast.success("Post sent back", "The author has been told what to change.");

@@ -382,11 +382,23 @@ export async function deleteCommentAction(input: unknown): Promise<ActionResult>
 // Assign and status (local only: nothing is sent to the platform)
 // ---------------------------------------------------------------------------
 
+/** Assigning and status changes are local writes, limited per user so they cannot be flooded. */
+async function checkTriageRate(userId: string): Promise<ActionFailure<void> | null> {
+  const limit = await rateLimit("engagementTriage", userId);
+  if (limit.allowed) return null;
+  return fail<void>("RATE_LIMITED", "You are making changes too quickly. Wait a moment and try again.", {
+    retryAfterSeconds: limit.retryAfterSeconds,
+  }) as ActionFailure<void>;
+}
+
 /** Gives a comment to a member who can reply, or clears the assignment (`assigneeId: null`). */
 export async function assignCommentAction(input: unknown): Promise<ActionResult> {
   const auth = await authorizeAction<void>(workspaceSlugOf(input), "engagement.assign");
   if (!auth.ok) return auth;
   const { ctx } = auth;
+
+  const limited = await checkTriageRate(ctx.user.id);
+  if (limited) return limited;
 
   const parsed = assignCommentSchema.safeParse(input);
   if (!parsed.success) return validationFailure<void>(parsed.error);
@@ -444,6 +456,9 @@ export async function setCommentStatusAction(input: unknown): Promise<ActionResu
   const auth = await authorizeAction<void>(workspaceSlugOf(input), "engagement.reply");
   if (!auth.ok) return auth;
   const { ctx } = auth;
+
+  const limited = await checkTriageRate(ctx.user.id);
+  if (limited) return limited;
 
   const parsed = setCommentStatusSchema.safeParse(input);
   if (!parsed.success) return validationFailure<void>(parsed.error);

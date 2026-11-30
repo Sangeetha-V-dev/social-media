@@ -254,11 +254,23 @@ export async function markConversationReadAction(input: unknown): Promise<Action
   return ok();
 }
 
+/** Assigning and status changes are local writes, limited per user so they cannot be flooded. */
+async function checkTriageRate(userId: string): Promise<ActionFailure<void> | null> {
+  const limit = await rateLimit("engagementTriage", userId);
+  if (limit.allowed) return null;
+  return fail<void>("RATE_LIMITED", "You are making changes too quickly. Wait a moment and try again.", {
+    retryAfterSeconds: limit.retryAfterSeconds,
+  }) as ActionFailure<void>;
+}
+
 /** Gives a conversation to a member who can reply, or clears the assignment (`assigneeId: null`). */
 export async function assignConversationAction(input: unknown): Promise<ActionResult> {
   const auth = await authorizeAction<void>(workspaceSlugOf(input), "engagement.assign");
   if (!auth.ok) return auth;
   const { ctx } = auth;
+
+  const limited = await checkTriageRate(ctx.user.id);
+  if (limited) return limited;
 
   const parsed = assignConversationSchema.safeParse(input);
   if (!parsed.success) return validationFailure<void>(parsed.error);
@@ -309,6 +321,9 @@ export async function setConversationStatusAction(input: unknown): Promise<Actio
   const auth = await authorizeAction<void>(workspaceSlugOf(input), "engagement.reply");
   if (!auth.ok) return auth;
   const { ctx } = auth;
+
+  const limited = await checkTriageRate(ctx.user.id);
+  if (limited) return limited;
 
   const parsed = setConversationStatusSchema.safeParse(input);
   if (!parsed.success) return validationFailure<void>(parsed.error);

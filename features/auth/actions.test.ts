@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => {
     },
     createClient: vi.fn(),
     getSession: vi.fn(),
+    logActivity: vi.fn(),
     redirect: vi.fn(),
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   };
@@ -29,6 +30,7 @@ vi.mock("next/navigation", () => ({ redirect: mocks.redirect }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: mocks.createClient }));
 vi.mock("@/lib/dal/session", () => ({ getSession: mocks.getSession }));
 vi.mock("@/lib/logger", () => ({ logger: mocks.logger }));
+vi.mock("@/lib/audit/log", () => ({ logActivity: mocks.logActivity }));
 
 import {
   requestPasswordResetAction,
@@ -407,6 +409,22 @@ describe("updatePasswordAction", () => {
     expect(auth.signOut).toHaveBeenCalledWith({ scope: "others" });
     expect(redirectedTo).toBe("/workspaces");
     expect(loggedText()).not.toContain(PASSWORD);
+    // An account-level audit entry (no workspace), without the password.
+    expect(mocks.logActivity).toHaveBeenCalledWith(
+      { workspaceId: null, actorId: "user-1", actorType: "user" },
+      "auth.password_changed",
+      { type: "profile", id: "user-1" },
+      { via: "reset_link", other_sessions_ended: true },
+    );
+    expect(JSON.stringify(mocks.logActivity.mock.calls)).not.toContain(PASSWORD);
+  });
+
+  it("writes no audit entry when the password was not changed", async () => {
+    auth.updateUser.mockResolvedValue({ error: { code: "weak_password", status: 422, name: "AuthWeakPasswordError", message: "weak" } });
+
+    await run(() => updatePasswordAction(null, form({ password: PASSWORD })));
+
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it("explains a reused password on the field", async () => {

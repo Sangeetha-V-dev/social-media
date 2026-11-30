@@ -203,19 +203,50 @@ describe("inviteMemberAction", () => {
     expect(mocks.sendEmail).not.toHaveBeenCalled();
   });
 
-  it("returns RATE_LIMITED with a retry time, keyed by the workspace", async () => {
+  it("returns RATE_LIMITED with a retry time when the workspace is over its limit", async () => {
     const supabase = inviteSetup();
-    mocks.rateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 1500 });
+    mocks.rateLimit.mockImplementation(async (name: string) =>
+      name === "teamInvitation" ? { allowed: false, retryAfterSeconds: 1500 } : { allowed: true, retryAfterSeconds: 0 },
+    );
 
     const result = await inviteMemberAction(input);
 
+    expect(mocks.rateLimit).toHaveBeenCalledWith("teamInvitationByUser", TEST_IDS.user);
     expect(mocks.rateLimit).toHaveBeenCalledWith("teamInvitation", TEST_IDS.workspace);
     expect(result).toMatchObject({
       ok: false,
       error: { code: "RATE_LIMITED", retryAfterSeconds: 1500 },
     });
-    if (!result.ok) expect(result.error.message).toContain("25 minutes");
+    if (!result.ok) {
+      expect(result.error.message).toContain("25 minutes");
+      expect(result.error.message).toContain("This workspace has sent");
+    }
     expect(supabase.from).not.toHaveBeenCalled();
+  });
+
+  it("returns RATE_LIMITED when the user is over their own limit, without counting against the workspace", async () => {
+    const supabase = inviteSetup();
+    mocks.rateLimit.mockImplementation(async (name: string) =>
+      name === "teamInvitationByUser" ? { allowed: false, retryAfterSeconds: 600 } : { allowed: true, retryAfterSeconds: 0 },
+    );
+
+    const result = await inviteMemberAction(input);
+
+    expect(mocks.rateLimit).toHaveBeenCalledTimes(1);
+    expect(mocks.rateLimit).toHaveBeenCalledWith("teamInvitationByUser", TEST_IDS.user);
+    expect(result).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", retryAfterSeconds: 600 } });
+    if (!result.ok) expect(result.error.message).toContain("You have sent too many invitations");
+    expect(supabase.from).not.toHaveBeenCalled();
+  });
+
+  it("passes on the seat limit of the database when the insert is refused there", async () => {
+    inviteSetup({ error: { code: "SF429", message: "LIMIT_REACHED", details: "max_members" } });
+
+    const result = await inviteMemberAction(input);
+
+    expect(result).toMatchObject({ ok: false, error: { code: "LIMIT_REACHED" } });
+    if (!result.ok) expect(result.error.message).toContain("no free seat");
+    expect(mocks.sendEmail).not.toHaveBeenCalled();
   });
 
   it("returns LIMIT_REACHED when the plan has no seat left", async () => {
@@ -241,7 +272,7 @@ describe("inviteMemberAction", () => {
     expect(supabase.from).not.toHaveBeenCalled();
   });
 
-  it("stores only the hash of the token, emails the link and writes the audit entry", async () => {
+  it("stores only the hash of the token and emails the link (the database audits the insert)", async () => {
     const supabase = inviteSetup();
 
     const result = await inviteMemberAction(input);
@@ -273,15 +304,10 @@ describe("inviteMemberAction", () => {
     expect(token).toBeDefined();
     expect(hashInvitationToken(token ?? "")).toBe(row.token_hash);
 
-    // The raw token is in the email only: not in the result and not in the audit entry.
+    // The raw token is in the email only: not in the result. `member.invited` is written by
+    // the invitation trigger in the same transaction as the insert, not a second time here.
     expect(JSON.stringify(result)).not.toContain(token);
-    expect(JSON.stringify(mocks.logActivity.mock.calls)).not.toContain(token);
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      state.ctx,
-      "member.invited",
-      { type: "workspace_invitation", id: TEST_IDS.invitation },
-      { email: "new.person@example.com", role: "editor", email_sent: true },
-    );
+    expect(mocks.logActivity).not.toHaveBeenCalled();
     expect(mocks.revalidatePath).toHaveBeenCalledWith("/w/acme/team");
   });
 
@@ -370,12 +396,20 @@ describe("resendInvitationAction", () => {
     expect(query?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
     expect(query?.has("eq", "status", "pending")).toBe(true);
     expect(mocks.sendEmail).toHaveBeenCalledTimes(1);
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      state.ctx,
-      "invitation.resent",
-      { type: "workspace_invitation", id: TEST_IDS.invitation },
-      expect.objectContaining({ email: "new.person@example.com" }),
+    // `invitation.resent` is written by the invitation trigger.
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it("does not email a new link when the database refuses to refresh the invitation", async () => {
+    actAs(
+      "owner",
+      fakeSupabase({
+        workspace_invitations: { error: { code: "SF429", message: "LIMIT_REACHED", details: "max_members" } },
+      }),
     );
+
+    expect(await resendInvitationAction(input)).toMatchObject({ ok: false, error: { code: "LIMIT_REACHED" } });
+    expect(mocks.sendEmail).not.toHaveBeenCalled();
   });
 
   it("answers NOT_FOUND for an invitation of another workspace or one that is not pending", async () => {
@@ -403,7 +437,7 @@ describe("revokeInvitationAction", () => {
     });
   });
 
-  it("revokes a pending invitation of this workspace and audits it", async () => {
+  it("revokes a pending invitation of this workspace (the database audits it)", async () => {
     const supabase = fakeSupabase({
       workspace_invitations: {
         data: { id: TEST_IDS.invitation, email: "new.person@example.com", role: "editor" },
@@ -417,12 +451,7 @@ describe("revokeInvitationAction", () => {
     expect(query?.argsOf("update")).toEqual([{ status: "revoked" }]);
     expect(query?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
     expect(query?.has("eq", "status", "pending")).toBe(true);
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      state.ctx,
-      "invitation.revoked",
-      { type: "workspace_invitation", id: TEST_IDS.invitation },
-      { email: "new.person@example.com", role: "editor" },
-    );
+    expect(mocks.logActivity).not.toHaveBeenCalled();
   });
 
   it("answers NOT_FOUND when nothing matched", async () => {
@@ -485,24 +514,40 @@ describe("acceptInvitationAction", () => {
     expect(fromDatabase).toEqual(malformed);
   });
 
-  it("joins the workspace, audits with the trusted workspace id and returns the slug", async () => {
+  it("joins the workspace through the database function (which audits) and returns the slug", async () => {
     const supabase = fakeSupabase({}, { accept_invitation: { data: "acme" } });
     mocks.createClient.mockResolvedValue(supabase.client);
-    const joinedCtx = fakeContext("editor", supabase.client);
-    mocks.lookupWorkspace.mockResolvedValue({ status: "ok", ctx: joinedCtx });
 
     const result = await acceptInvitationAction({ token });
 
     expect(result).toEqual({ ok: true, data: { slug: "acme" } });
     expect(supabase.rpc).toHaveBeenCalledWith("accept_invitation", { p_token: token });
-    expect(mocks.lookupWorkspace).toHaveBeenCalledWith("acme");
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      joinedCtx,
-      "member.joined",
-      { type: "workspace_member", id: joinedCtx.memberId },
-      { role: "editor", via: "invitation" },
-    );
-    expect(JSON.stringify(mocks.logActivity.mock.calls)).not.toContain(token);
+    // `member.joined` is written by accept_invitation itself.
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+    expect(mocks.revalidatePath).toHaveBeenCalledWith("/w/acme/team");
+    expect(mocks.revalidatePath).toHaveBeenCalledWith("/workspaces");
+  });
+
+  it("is rate limited per user before any token is looked up", async () => {
+    const supabase = fakeSupabase({}, { accept_invitation: { data: "acme" } });
+    mocks.createClient.mockResolvedValue(supabase.client);
+    mocks.rateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 300 });
+
+    const result = await acceptInvitationAction({ token });
+
+    expect(mocks.rateLimit).toHaveBeenCalledWith("invitationAccept", TEST_IDS.user);
+    expect(result).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", retryAfterSeconds: 300 } });
+    expect(supabase.rpc).not.toHaveBeenCalled();
+  });
+
+  it("explains a full plan when the database has no seat for the new member", async () => {
+    const supabase = fakeSupabase({}, { accept_invitation: { error: { message: "LIMIT_REACHED", details: "max_members" } } });
+    mocks.createClient.mockResolvedValue(supabase.client);
+
+    const result = await acceptInvitationAction({ token });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "LIMIT_REACHED" } });
+    if (!result.ok) expect(result.error.message).toContain("no free seat");
   });
 });
 

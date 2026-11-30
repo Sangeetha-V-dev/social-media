@@ -215,6 +215,9 @@ function sharedChecks<I extends { workspaceSlug: string }>(
 }
 
 const byId = { workspaceSlug: "acme", postId: POST };
+/** The version the reviewer saw, as the post page sends it. */
+const VERSION = "2026-11-30T10:00:00.123456+00:00";
+const reviewed = { ...byId, expectedUpdatedAt: VERSION };
 const badId = { workspaceSlug: "acme", postId: "101" };
 
 sharedChecks("createPostAction", createPostAction, { workspaceSlug: "acme", content: "Hi" }, { workspaceSlug: "acme", linkUrl: "javascript:alert(1)" }, { forbidden: ["viewer"] });
@@ -222,8 +225,8 @@ sharedChecks("updatePostAction", updatePostAction, { ...byId, content: "Hi" }, {
 sharedChecks("deletePostAction", deletePostAction, byId, badId, { forbidden: ["viewer"] });
 sharedChecks("duplicatePostAction", duplicatePostAction, byId, badId, { forbidden: ["viewer"] });
 sharedChecks("submitForApprovalAction", submitForApprovalAction, byId, badId, { forbidden: ["viewer"] });
-sharedChecks("approvePostAction", approvePostAction, byId, badId, { forbidden: ["viewer", "contributor"] });
-sharedChecks("rejectPostAction", rejectPostAction, { ...byId, reason: "Shorten it." }, { ...byId, reason: "  " }, { forbidden: ["viewer", "contributor"] });
+sharedChecks("approvePostAction", approvePostAction, reviewed, { ...badId, expectedUpdatedAt: VERSION }, { forbidden: ["viewer", "contributor"] });
+sharedChecks("rejectPostAction", rejectPostAction, { ...reviewed, reason: "Shorten it." }, { ...reviewed, reason: "  " }, { forbidden: ["viewer", "contributor"] });
 sharedChecks("validatePostAction", validatePostAction, { workspaceSlug: "acme", content: "Hi" }, { workspaceSlug: "acme", variants: [{ accountId: "x" }] }, { forbidden: ["viewer"] });
 
 describe("rate limit", () => {
@@ -237,8 +240,8 @@ describe("rate limit", () => {
       await deletePostAction(byId),
       await duplicatePostAction(byId),
       await submitForApprovalAction(byId),
-      await approvePostAction(byId),
-      await rejectPostAction({ ...byId, reason: "x" }),
+      await approvePostAction(reviewed),
+      await rejectPostAction({ ...reviewed, reason: "x" }),
     ]) {
       expect(result).toMatchObject({ ok: false, error: { code: "RATE_LIMITED", retryAfterSeconds: 30 } });
     }
@@ -769,43 +772,70 @@ describe("approvePostAction", () => {
   it("answers NOT_FOUND for a post of another workspace", async () => {
     const supabase = fakeSupabase({ posts: { data: null } });
     actAs("editor", supabase);
-    expect(await approvePostAction(byId)).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+    expect(await approvePostAction(reviewed)).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+    expect(supabase.rpc).not.toHaveBeenCalled();
   });
 
   it("refuses a post that is not waiting for approval", async () => {
     const supabase = fakeSupabase({ posts: postRow({ status: "draft" }) });
     actAs("editor", supabase);
-    expect(await approvePostAction(byId)).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+    expect(await approvePostAction(reviewed)).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
     expect(supabase.queriesFor("posts")).toHaveLength(1);
+    expect(supabase.rpc).not.toHaveBeenCalled();
   });
 
-  it("approves, tells the author and writes an audit entry", async () => {
-    const supabase = fakeSupabase({
-      posts: [postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }), { data: { id: POST } }],
-    });
+  it("needs the version the reviewer saw", async () => {
+    const supabase = fakeSupabase({ posts: postRow({ status: "pending_approval" }) });
+    actAs("editor", supabase);
+    const result = await approvePostAction(byId as never);
+    expect(result).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
+    if (!result.ok) expect(result.error.fieldErrors?.expectedUpdatedAt).toBeDefined();
+    expect(supabase.rpc).not.toHaveBeenCalled();
+  });
+
+  it("approves through the database function with that version and tells the author", async () => {
+    const supabase = fakeSupabase(
+      { posts: postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }) },
+      { approve_post: {} },
+    );
     actAs("editor", supabase);
 
-    expect(await approvePostAction(byId)).toEqual({ ok: true, data: undefined });
-    const update = supabase.queriesFor("posts")[1];
-    // Only the status: who approved and when is set by the database.
-    expect(update?.argsOf("update")?.[0]).toEqual({ status: "approved" });
-    expect(update?.has("eq", "status", "pending_approval")).toBe(true);
-    expect(update?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
+    expect(await approvePostAction(reviewed)).toEqual({ ok: true, data: undefined });
+    // No table write: `approved` can only be set by the function, which also audits.
+    expect(supabase.rpc).toHaveBeenCalledTimes(1);
+    expect(supabase.rpc).toHaveBeenCalledWith("approve_post", { p_post_id: POST, p_expected_updated_at: VERSION });
+    expect(supabase.queriesFor("posts")).toHaveLength(1);
+    expect(supabase.queriesFor("posts")[0]?.argsOf("update")).toBeUndefined();
     expect(mocks.notify).toHaveBeenCalledWith(
       [TEST_IDS.otherUser],
       expect.objectContaining({ type: "post.approved", workspaceId: TEST_IDS.workspace, entityId: POST }),
     );
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      expect.anything(),
-      "post.approved",
-      { type: "post", id: POST },
-      expect.objectContaining({ author_id: TEST_IDS.otherUser }),
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["CONFLICT", "stale_version", "CONFLICT", /changed after you opened it/],
+    ["CONFLICT", "post_not_pending_approval", "CONFLICT", /not waiting for approval/],
+    ["FORBIDDEN", "role_not_allowed", "FORBIDDEN", /does not allow approving/],
+    ["NOT_FOUND", "post_not_found", "NOT_FOUND", /does not exist/],
+  ])("turns the database refusal %s / %s into %s, without notifying", async (message, details, code, text) => {
+    const supabase = fakeSupabase(
+      { posts: postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }) },
+      { approve_post: { error: { message, details } } },
     );
+    actAs("admin", supabase);
+
+    expect(await approvePostAction(reviewed)).toMatchObject({
+      ok: false,
+      error: { code, message: expect.stringMatching(text) },
+    });
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(mocks.revalidatePath).not.toHaveBeenCalled();
   });
 });
 
 describe("rejectPostAction", () => {
-  const input = { ...byId, reason: "Shorten the first paragraph." };
+  const input = { ...reviewed, reason: "Shorten the first paragraph." };
 
   it("refuses a post that is not waiting for approval", async () => {
     const supabase = fakeSupabase({ posts: postRow({ status: "approved" }) });
@@ -814,7 +844,7 @@ describe("rejectPostAction", () => {
     expect(supabase.queriesFor("posts")).toHaveLength(1);
   });
 
-  it("returns the post to draft with the reason stored, tells the author and writes an audit entry", async () => {
+  it("returns the post to draft through the database function (which audits) and tells the author", async () => {
     const supabase = fakeSupabase(
       { posts: postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }) },
       { reject_post: {} },
@@ -824,7 +854,11 @@ describe("rejectPostAction", () => {
     expect(await rejectPostAction({ ...input, reason: "  Shorten the first paragraph.  " })).toEqual({ ok: true, data: undefined });
     // The status change and the stored reason are one database function; no table write.
     expect(supabase.rpc).toHaveBeenCalledTimes(1);
-    expect(supabase.rpc).toHaveBeenCalledWith("reject_post", { p_post_id: POST, p_reason: "Shorten the first paragraph." });
+    expect(supabase.rpc).toHaveBeenCalledWith("reject_post", {
+      p_post_id: POST,
+      p_reason: "Shorten the first paragraph.",
+      p_expected_updated_at: VERSION,
+    });
     expect(supabase.queriesFor("posts")).toHaveLength(1);
     expect(supabase.queriesFor("posts")[0]?.has("eq", "workspace_id", TEST_IDS.workspace)).toBe(true);
     expect(mocks.notify).toHaveBeenCalledWith(
@@ -836,12 +870,20 @@ describe("rejectPostAction", () => {
         actionUrl: `/w/acme/posts/${POST}/edit`,
       }),
     );
-    expect(mocks.logActivity).toHaveBeenCalledWith(
-      expect.anything(),
-      "post.rejected",
-      { type: "post", id: POST },
-      expect.objectContaining({ reason: "Shorten the first paragraph." }),
+    expect(mocks.logActivity).not.toHaveBeenCalled();
+  });
+
+  it("refuses to send back a version the reviewer did not see", async () => {
+    const supabase = fakeSupabase(
+      { posts: postRow({ status: "pending_approval", author_id: TEST_IDS.otherUser }) },
+      { reject_post: { error: { message: "CONFLICT", details: "stale_version" } } },
     );
+    actAs("editor", supabase);
+    expect(await rejectPostAction(input)).toMatchObject({
+      ok: false,
+      error: { code: "CONFLICT", message: expect.stringMatching(/changed after you opened it/) },
+    });
+    expect(mocks.notify).not.toHaveBeenCalled();
   });
 
   it("does not notify when the approver rejects their own post", async () => {

@@ -2,6 +2,7 @@
 
 > Part of the SocialFlow AI blueprint. Read `PROJECT_CREATION_BLUEPRINT.md` first.
 > Research date: 2026-11-28.
+> Status (2026-11-30): **built, not deployed.** All 21 modules have code. It is tested against the local Supabase stack, a mock platform server and a fake AI provider only: nothing is deployed, and no real social platform or AI provider has been called. Section 5.0 says, per module, what is built, what is partial and what is not built. The module tables in 5.1 to 5.21 remain the requirements.
 
 ## 1. Product summary
 
@@ -51,7 +52,7 @@ Where the brief was open, these assumptions were made. Change them here first if
 | A7 | One Supabase project per environment (production, staging). Preview deployments use the staging project unless Supabase Branching is enabled. |
 | A8 | Roles are fixed (owner, admin, editor, contributor, viewer). Custom roles are not required. |
 | A9 | Video size is capped per plan (default 200 MB) even where a platform allows more, because uploads run inside serverless time limits. |
-| A10 | Email (verification, invitations, alerts) is sent through a custom SMTP provider configured in Supabase. The provider is chosen at deployment. |
+| A10 | Auth email (verification, password reset) is sent by Supabase through a custom SMTP provider configured in Supabase. Application email (invitations, alerts) is sent by `lib/notifications/mailer.ts` through an email provider's HTTPS API; the only adapter built is Resend. Neither is configured yet. |
 
 ## 4. Non-functional requirements
 
@@ -73,6 +74,36 @@ Where the brief was open, these assumptions were made. Change them here first if
 Priority: **P0** = required for first usable release · **P1** = required for launch · **P2** = after launch.
 Phase numbers refer to `DEVELOPMENT_ROADMAP.md`.
 
+### 5.0 Built state per module (2026-11-30)
+
+"Built" means the code exists and has automated tests that run locally (unit tests, pgTAP, integration tests against the local database and the mock platform, Playwright). It does **not** mean it has worked against a real platform, a real AI provider or a hosted environment: none of that has happened. Which acceptance criteria a test covers is marked in `DEVELOPMENT_ROADMAP.md`.
+
+| # | Module | Built | Partial | Not built |
+|---|---|---|---|---|
+| 5.1 | Authentication | Sign-up with email confirmation, login, forgot and reset password, resend verification, sign-out (this device or everywhere), session refresh in `proxy.ts`, protected routes, safe `next` redirect, generic messages | OAuth login: the buttons and `signInWithOAuthAction` exist and show only for providers in `NEXT_PUBLIC_AUTH_PROVIDERS`; never tried with a real provider | CAPTCHA (the actions pass a token through; there is no widget and no provider). Custom SMTP is not configured |
+| 5.2 | User Profile | Name, timezone, theme (light, dark, system); notification preferences; change password | — | Avatar upload (the `avatars` bucket and its policies exist; no action or form uses them), locale, delete account |
+| 5.3 | Workspace Management | Create (name, slug, timezone), onboarding wizard, switcher, `/workspaces` list, edit name, default timezone and approval setting, delete (typed confirmation), transfer ownership | Logo: `updateWorkspaceAction` accepts a `logoPath`, but the settings form has no logo upload | Hard delete of a workspace 30 days after deletion (the cleanup job says it does not do this); workspace data export |
+| 5.4 | Social Account Connections | For Facebook Pages, Instagram, LinkedIn member and YouTube: connect through OAuth, choose Pages or channels, status, granted permissions, token expiry, reconnect, rename, disconnect, hourly token refresh job, requirements shown before connecting, plan limit, feature flags. Tokens stored as AES-256-GCM ciphertext | Everything is exercised against the mock platform server only. PKCE is not used on any of the four server-side flows (see `SOCIAL_API_INTEGRATIONS.md`). Revoke on disconnect exists for YouTube only; Instagram webhooks are not unsubscribed on disconnect | Telegram bot token connect; manual "refresh account"; Meta deauthorize callback; LinkedIn Company Page connect; every Tier 2 and Tier 3 platform |
+| 5.5 | Dashboard | Stat cards, upcoming posts, account health, "needs attention" list, setup checklist for a new workspace; each widget in its own Suspense boundary with an error boundary | — | "Recent performance" widget |
+| 5.6 | Content Composer | Account selector, base text, per-account variants, media with order and alt text, platform options, live validation, live preview, save draft, autosave of an existing draft, duplicate, delete, submit for approval, approve, reject with a reason; posts list with status tabs, filters and bulk actions; post detail | — | Options for platforms without an adapter (for example a Pinterest board) |
+| 5.7 | AI Content Studio | Captions, hashtags, rewrite, repurpose, ideas, campaign plan (creates drafts), "use in composer", assistant panel in the composer, credit display, credits and rate limits | Only the fake provider has been exercised end to end. The Anthropic adapter has unit tests with a mocked `fetch`; no real call has been made | — |
+| 5.8 | Media Library | Direct upload to Storage (resumable for large files), folders, tags, search and filters, alt text, details drawer with "used in", delete protection for assets in scheduled posts, storage usage against the plan, picker dialog in the composer, cleanup of deleted and abandoned files | A large or interrupted upload has not been tested | — |
+| 5.9 | Post Scheduler | Schedule with date, time and timezone; calendar with month, week and list views; drag or keyboard reschedule; cancel; filters; approval step; past and non-existent local times refused | — | Best-time hint in the schedule dialog |
+| 5.10 | Publishing Management | Background publisher with atomic claim, retries with backoff, attempt history, terminal failure, "needs verification" and its resolution, publish now, manual retry, notifications, `PUBLISHING_PAUSED` switch, publisher health panel | The per-account rate budget is read by the publisher but nothing writes it. Media publishing cannot be exercised locally (adapters require `https` media URLs) | Publishing to a real platform has never happened |
+| 5.11 | Unified Comment Management | Webhook and polling sync, filters by account, status and sentiment, reply, hide, delete, assign, mark read or archived, AI reply suggestion with approval, sentiment batch. Platforms: Facebook Pages, Instagram, YouTube | Sentiment has run only with the fake provider. LinkedIn comment code exists but cannot be reached (it needs Company Pages, which cannot be connected). YouTube push notifications: the endpoint exists but nothing subscribes a channel, so YouTube comments arrive by polling only | Manual "sync now" |
+| 5.12 | Unified Inbox | Conversation list, thread, text reply, reply-window indicator enforced on the server, assign, status, unread counts, live update of an open thread, AI reply suggestion. Platforms: Messenger (Facebook Pages) and Instagram | — | Attachments in replies (replies are text only); the 7-day human-agent extension; every other platform |
+| 5.13 | Automation Workflow Builder | Triggers: comment received, message received, post published, post failed, schedule. Conditions: platform, account, keyword, sentiment, new author, time of day. Actions: notify, assign to a member, archive, AI reply draft, send reply, send message, send template reply, create draft post. Dry run, run history, activate and pause, approval queue, caps, loop protection, stop after five failures, audited auto-send opt-in | Sending without approval (auto-send) is limited to the fixed-text reply actions on Facebook and Instagram, with a daily cap; without the opt-in they wait in the approval queue. AI drafts always wait for approval | Tag action |
+| 5.14 | Social Media Analytics | Date range and account filters, KPI row, trend charts with table view, platform comparison, top posts, CSV export (restricted and audited), "—" for missing data, hourly sync job | Numbers have never been compared with a real platform | — |
+| 5.15 | AI Performance Prediction | Baseline model (version 1) per account, nightly training and evaluation, promotion rule, "not enough data" state, estimate with range, sample size and confidence, best-time heatmap, model quality panel, real 7-day result filled in later | The "Predict" panel is on the predictions page, not inside the composer. No model has been trained on real data | Prediction v2 and later |
+| 5.16 | Notifications | Bell with unread count, notifications page, live delivery over Realtime, per-user preferences, de-duplication, email through the mailer for the types that send email | Email needs `EMAIL_PROVIDER` (`resend` only), which is not configured; no email has been delivered | — |
+| 5.17 | Team Management | Invite with a role, pending invitations, resend, revoke, accept, change role, remove, leave, transfer ownership, member limit by plan | The invitation email is sent only when an email provider is configured; otherwise the admin copies the link | — |
+| 5.18 | Roles and Permissions | Five fixed roles, one permission matrix (`lib/dal/permissions.ts`), UI gating, server checks, RLS policies | — | — |
+| 5.19 | Subscription-ready Architecture | Plan catalogue, limits, usage counters, limit checks (`LIMIT_REACHED`), pricing page, billing page with plan and usage | — | Checkout, billing portal, payment webhooks (no provider chosen) |
+| 5.20 | Application Settings | Profile, workspace, notifications, security (password, sign out everywhere), billing, audit log; delete-workspace section | — | MFA (the security page says it is not available) |
+| 5.21 | Audit Logs | Append-only `activity_logs`, viewer for owner and admin with filters and cursor pagination, 24-month retention purge | — | — |
+
+Cross-cutting items that are **not built**: Content-Security-Policy with nonce, CAPTCHA, MFA, Vercel Firewall rules, `db-migrate.yml`, `e2e.yml`, monitoring and alerts, translations (the interface is English only). See `SECURITY_ARCHITECTURE.md` and `DEPLOYMENT_GUIDE.md` section 9.1.
+
 ---
 
 ### 5.1 Authentication
@@ -83,7 +114,7 @@ Phase numbers refer to `DEVELOPMENT_ROADMAP.md`.
 | **Features** | Email + password sign-up; email verification; login; forgot and reset password; optional OAuth login (shown only when configured); sign-out; session refresh; protected routes. |
 | **User interactions** | Fill the register form → receive email → click the link → land in onboarding. Sign in. Request a reset link and set a new password. |
 | **Database** | `auth.users` (Supabase), `profiles` (created by trigger). |
-| **Backend** | Server Actions in `features/auth`; Route Handlers `/auth/confirm`, `/auth/callback`; `src/proxy.ts` with `updateSession()`; DAL `getSession()` using `getClaims()`. |
+| **Backend** | Server Actions in `features/auth`; Route Handlers `/auth/confirm`, `/auth/callback`; `proxy.ts` with `updateSession()`; DAL `getSession()` using `getClaims()`. |
 | **Frontend pages** | `/login`, `/register`, `/forgot-password`, `/reset-password`, `/verify-email`. |
 | **API** | Section 4.1 and 3.1 of `API_DOCUMENTATION.md`. |
 | **Security** | Generic messages (no account enumeration); CAPTCHA; rate limits; safe redirect validation; secure cookies; never trust `getSession()` on the server. |
@@ -128,10 +159,10 @@ Phase numbers refer to `DEVELOPMENT_ROADMAP.md`.
 | **Features** | Connect through official OAuth (or bot token for Telegram); choose which Pages or channels to add; show status, granted permissions, token expiry; reconnect; disconnect; automatic token refresh; per-platform requirements shown before connecting. |
 | **User interactions** | "Connect account" → pick platform → read requirements → authorise at the platform → return → pick accounts. Reconnect from a warning banner. |
 | **Database** | `social_accounts`, `social_account_credentials`, `oauth_states`. |
-| **Backend** | Adapters in `src/lib/social/<platform>`; `startConnectAction`; callback Route Handler; cron `refresh-tokens`. |
+| **Backend** | Adapters in `lib/social/<platform>`; `startConnectAction`; callback Route Handler; cron `refresh-tokens`. |
 | **Frontend pages** | `/w/[slug]/accounts`, `/w/[slug]/accounts/select`. |
 | **API** | Sections 3.2 and 4.4. |
-| **Security** | `state` + PKCE; tokens encrypted (AES-256-GCM) in a server-only table; least scopes; revoke on disconnect; only owner and admin can connect or disconnect. |
+| **Security** | Single-use `state` bound to user and workspace (PKCE is not used by the four built platforms; see `SOCIAL_API_INTEGRATIONS.md`); tokens encrypted (AES-256-GCM) in a server-only table; least scopes; revoke on disconnect; only owner and admin can connect or disconnect. |
 | **Depends on** | Workspace Management, Roles and Permissions; platform developer apps and their approvals. |
 | **Priority** | P0 · Phase 4 |
 
@@ -173,7 +204,7 @@ Phase numbers refer to `DEVELOPMENT_ROADMAP.md`.
 | **Features** | Caption generation; hashtag suggestions; rewrite (shorter, longer, tone, grammar); repurpose for other platforms; content ideas; campaign generation (creates drafts); usage and credit display. |
 | **User interactions** | Use tools in the AI Studio page or the assistant panel inside the composer; insert a result into the composer and edit it. |
 | **Database** | `ai_generations`, `usage_counters`. |
-| **Backend** | `src/lib/ai` provider adapters and prompts; Server Actions in `features/ai-studio`. |
+| **Backend** | `lib/ai` provider adapters and prompts; Server Actions in `features/ai-studio`. |
 | **Frontend pages** | `/w/[slug]/ai-studio`; panel inside `/create`. |
 | **API** | Section 4.8. |
 | **Security** | API key server-only; credits and rate limits; input length caps; output treated as untrusted text; AI never publishes by itself. |
@@ -299,8 +330,8 @@ Phase numbers refer to `DEVELOPMENT_ROADMAP.md`.
 | **Features** | Expected impressions or views, likes, comments, engagement rate, each with a range; high-engagement probability; best-time heatmap; model quality panel (sample size, measured error, comparison with a naive baseline); "not enough data" state. |
 | **User interactions** | Press "Predict" on a draft; read the heatmap; see how accurate past predictions were. |
 | **Database** | `prediction_models`, `prediction_results`, `analytics_snapshots`. |
-| **Backend** | `src/lib/prediction` (TypeScript); cron `train-predictions`. |
-| **Frontend pages** | `/w/[slug]/predictions`; panel in the composer. |
+| **Backend** | `lib/prediction` (TypeScript); cron `train-predictions`. |
+| **Frontend pages** | `/w/[slug]/predictions` (the "Predict" panel is on this page; a panel in the composer was planned and is not built). |
 | **API** | Section 4.10. |
 | **Security** | Uses only the workspace's own data; no fabricated accuracy; clearly labelled as an estimate. |
 | **Depends on** | Analytics with at least 30 measured posts per account. |
@@ -314,7 +345,7 @@ Phase numbers refer to `DEVELOPMENT_ROADMAP.md`.
 | **Features** | In-app bell with unread count; notification list; live delivery; email for important types; per-user preferences; de-duplication. |
 | **User interactions** | Click a notification to open the related item; mark read; change preferences. |
 | **Database** | `notifications`, `profiles.notification_settings`. |
-| **Backend** | `src/lib/notifications`; Realtime Broadcast trigger; mailer. |
+| **Backend** | `lib/notifications`; Realtime Broadcast trigger; mailer. |
 | **Frontend pages** | Header bell; `/w/[slug]/notifications`; `/settings/notifications`. |
 | **API** | Section 4.11. |
 | **Security** | Users read only their own notifications; private Realtime channel; links are relative paths. |
@@ -344,7 +375,7 @@ Phase numbers refer to `DEVELOPMENT_ROADMAP.md`.
 | **Features** | Five fixed roles; one permission matrix; UI gating; server checks; database policies; approval workflow for contributors. |
 | **User interactions** | Admin picks a role when inviting or editing a member; users see only what they can use. |
 | **Database** | `workspace_members.role`; RLS helper functions in `private`. |
-| **Backend** | `src/lib/dal/permissions.ts`; `requirePermission`. |
+| **Backend** | `lib/dal/permissions.ts`; `requirePermission`. |
 | **Frontend pages** | Role selector in `/team`; `PermissionGate` everywhere. |
 | **API** | Used by every action. |
 | **Security** | Three layers (UI, server, RLS); roles read from the database, not from stale token claims. |

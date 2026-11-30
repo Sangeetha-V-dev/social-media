@@ -44,7 +44,12 @@ import { disconnectAccount } from "./worker";
  * No action returns, logs or redirects with a token, an authorization code or a state value.
  */
 
-const WORKSPACE_LAYOUT = "/w/[workspaceSlug]";
+/**
+ * Route file of the workspace layout as `revalidatePath` expects a pattern: the file
+ * structure, route group included (node_modules/next/dist/docs, `revalidatePath`:
+ * "a string that represents your route file structure", "or with route groups").
+ */
+const WORKSPACE_LAYOUT = "/(app)/w/[workspaceSlug]";
 const SELECTION_EXPIRED =
   "This list of accounts has expired. Start again with “Connect account”; nothing was connected.";
 
@@ -157,6 +162,14 @@ export async function completeAccountSelectionAction(
   const auth = await authorizeAction<ConnectedAccountsResultDto>(workspaceSlugOf(input), "accounts.connect");
   if (!auth.ok) return auth;
   const { ctx } = auth;
+
+  // Each call decrypts the waiting token set and calls the platform once per chosen account.
+  const limit = await rateLimit("accountSelection", ctx.user.id);
+  if (!limit.allowed) {
+    return fail("RATE_LIMITED", "Too many attempts to connect accounts. Wait a while and try again.", {
+      retryAfterSeconds: limit.retryAfterSeconds,
+    });
+  }
 
   const parsed = completeAccountSelectionSchema.safeParse(input);
   if (!parsed.success) return validationFailure(parsed.error, "Choose at least one account.");

@@ -1,7 +1,20 @@
 # SocialFlow AI — Security and Performance Architecture
 
 > Part of the SocialFlow AI blueprint. Read `PROJECT_CREATION_BLUEPRINT.md` first.
-> Research date: 2026-11-28.
+> Research date: 2026-11-28. Brought in line with the built code on 2026-11-30.
+
+**Status.** The application is built and runs against the local Supabase stack. Nothing is deployed. This document now states what the code does. Controls that the design names but the code does not implement are listed here once and marked "not built" in their sections:
+
+| Control | State |
+|---|---|
+| Content Security Policy with a per-request nonce | **Not built.** No `Content-Security-Policy` header is sent (section 9) |
+| CAPTCHA on auth forms | **Not built.** The auth actions pass an optional `captchaToken` through to Supabase Auth, but no form renders a CAPTCHA widget and none is configured in `supabase/config.jsonc` (section 3) |
+| MFA (TOTP) | **Not built.** No enrolment or challenge screen, no `aal` enforcement; TOTP is switched off in `supabase/config.jsonc` (section 3) |
+| Vercel WAF rate-limit rules | **Not configured.** They are settings of a hosted project and nothing is deployed (section 10) |
+| Account deletion | **Not built** (section 3) |
+| Key rotation job | **Not built.** The per-row re-encrypt function exists; nothing calls it for all rows (section 6) |
+| Hard delete of a workspace 30 days after its soft delete | **Not built** (`DATABASE_SCHEMA.md` section 10) |
+| Secret scanning, pre-commit key check, `npm audit` in CI, bundle-size check | **Not set up** in this repository (`.github/workflows/ci.yml` runs lint, typecheck, unit tests, build, migrations, pgTAP and the generated-types check) |
 
 ## 1. What we protect and from whom
 
@@ -16,10 +29,10 @@
 | Threat | Main defences |
 |---|---|
 | A user of workspace A reads or changes workspace B (IDOR, broken access control) | RLS on every table, DAL checks, explicit `workspace_id` filters, tests per table |
-| Account takeover | Supabase Auth, CAPTCHA, rate limits, leaked-password protection, MFA for admins |
+| Account takeover | Supabase Auth and its rate limits, 10-character minimum password, generic answers. Planned and not built: CAPTCHA, MFA for admins. Leaked-password protection is a hosted-project setting and is not enabled anywhere yet |
 | Token theft from database, logs or browser | App-layer encryption, server-only modules, log redaction |
-| Forged requests to callbacks, webhooks, cron | OAuth `state` + PKCE, signature checks, shared-secret check |
-| Injection (XSS, SQL, prompt injection) | React escaping, CSP, parameterised queries, AI output treated as untrusted text |
+| Forged requests to callbacks, webhooks, cron | OAuth `state` (PKCE is not used, section 5), signature checks, shared-secret check |
+| Injection (XSS, SQL, prompt injection) | React escaping, parameterised queries, AI output treated as untrusted text. A CSP is planned and not built |
 | Abuse and cost attacks (AI spam, API floods) | Rate limits, plan credits, per-workspace spend caps |
 | Mistakes by our own automation | Human approval, caps, idempotent jobs, audit log |
 
@@ -36,17 +49,18 @@ Rule from the Next.js docs that shapes this design: **every Server Action and ev
 
 | Control | Implementation |
 |---|---|
-| Session storage | Supabase session in cookies managed by `@supabase/ssr` (`getAll` / `setAll`). Cookies are `Secure`, `SameSite=Lax`, path `/`. |
-| Session verification | `supabase.auth.getClaims()` on the server. `getSession()` is never trusted in server code. |
-| Session refresh | `src/proxy.ts` → `updateSession()` on each matched request. |
-| Password policy | Minimum 10 characters, leaked-password protection enabled in Supabase. |
-| Email verification | Required before a workspace can be created. PKCE `token_hash` flow through `/auth/confirm`. |
-| Enumeration | Sign-up, login and reset always return the same generic message. |
-| Brute force | Supabase limits (sign-in and sign-up 30 per 5 minutes per IP; one email per user per 60 seconds), CAPTCHA on auth forms, plus a Vercel WAF rate-limit rule on `/login` and `/register`. |
-| Redirects | `next` parameters must be relative paths that start with one `/` and not `//`. Supabase redirect allow-list uses exact production URLs. |
-| MFA | TOTP offered to all; required for `owner` and `admin` in a later phase, enforced through the `aal` claim. |
-| Sign-out | Server Action; clears cookies. "Sign out everywhere" uses the global scope. |
-| Account deletion | Removes the profile, memberships, and (if sole owner) asks to transfer or delete workspaces first. |
+| Session storage | Supabase session in cookies managed by `@supabase/ssr` (`getAll` / `setAll`). The cookie options are the ones `@supabase/ssr` supplies; the app does not override them. |
+| Session verification | `supabase.auth.getClaims()` on the server (`lib/dal/session.ts`, `lib/supabase/proxy.ts`). The Supabase `getSession()` is never trusted in server code. (The DAL exports its own `getSession()` helper; it is a wrapper around `getClaims()`.) |
+| Session refresh | `proxy.ts` (repository root) → `updateSession()` in `lib/supabase/proxy.ts` on each matched request. The matcher excludes static files, `/api/webhooks`, `/api/cron` and `/api/health`. |
+| Password policy | Minimum 10 characters, checked by Zod (`PASSWORD_MIN_LENGTH` in `config/limits.ts`) and by Supabase Auth (`minimum_password_length` in `supabase/config.jsonc`). Leaked-password protection is a setting of the hosted project; it is not enabled anywhere yet (nothing is deployed). The actions already handle the `weak_password` answer. |
+| Email verification | Required before a workspace can be created: `create_workspace()` refuses a user whose email is not confirmed, and the local stack has `enable_confirmations` on. `token_hash` flow through `/auth/confirm`. |
+| Enumeration | Sign-up always ends on the "check your inbox" screen; password reset and resend always answer the same; every sign-in refusal has one message. |
+| Brute force | Supabase Auth limits only. Hosted default: sign-in and sign-up 30 per 5 minutes per IP. **The local stack raises this to 1,000** (`auth.rate_limit.sign_in_sign_ups` in `supabase/config.jsonc`) so the end-to-end suite is not throttled; that value must not be copied to a hosted project. Not built: CAPTCHA on the forms, a Vercel WAF rule on `/login` and `/register`. The app has no rate limit of its own on the auth actions. |
+| Redirects | `next` parameters must pass `isSafeRedirectPath()` in `lib/security/safe-redirect.ts`: one leading `/`, not `//` or `/\`, no backslash or control character anywhere, at most 2,048 characters, and a URL parser must agree it stays on the same origin. The Supabase redirect allow-list for a hosted project is not set yet; the local stack allows `http://localhost:3000/**` and `http://127.0.0.1:3000/**`. |
+| MFA | **Not built.** The verified session carries the `aal` claim (`SessionUser.aal`), but nothing reads it, and there is no enrolment or challenge screen. |
+| Password change | Reset link (`updatePasswordAction`) and Settings (`changePasswordAction`) both end every other session of the account (`signOut({ scope: "others" })`). The Settings action writes the audit entry `auth.password_changed`. The Settings form asks for the new password twice; it does not ask for the current password, and the local stack has `secure_password_change` off. |
+| Sign-out | Server Action `signOutAction`; clears cookies. A form field `scope=global` ends the sessions on every device. |
+| Account deletion | **Not built.** There is no action or screen that deletes a user account. |
 
 ## 4. Authorization
 
@@ -56,19 +70,21 @@ Rule from the Next.js docs that shapes this design: **every Server Action and ev
 |---|:-:|:-:|:-:|:-:|:-:|
 | `workspace.read` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `workspace.update` | ✅ | ✅ | | | |
-| `workspace.delete`, transfer ownership | ✅ | | | | |
+| `workspace.delete`, `workspace.transfer_ownership` | ✅ | | | | |
 | `billing.manage` | ✅ | | | | |
 | `team.invite`, `team.remove`, `team.change_role` | ✅ | ✅ (not the owner's role) | | | |
 | `accounts.connect`, `accounts.disconnect` | ✅ | ✅ | | | |
 | `accounts.read` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `media.upload` | ✅ | ✅ | ✅ | ✅ | |
-| `media.delete` | ✅ | ✅ | ✅ | own | |
+| `media.delete_own` | ✅ | ✅ | ✅ | ✅ | |
+| `media.delete_any` | ✅ | ✅ | ✅ | | |
 | `posts.create`, `posts.edit_own` | ✅ | ✅ | ✅ | ✅ | |
 | `posts.edit_any`, `posts.delete_any` | ✅ | ✅ | ✅ | | |
-| `posts.schedule`, `posts.publish` | ✅ | ✅ | ✅ | submits for approval | |
+| `posts.submit_for_approval` | ✅ | ✅ | ✅ | ✅ | |
+| `posts.schedule`, `posts.publish` | ✅ | ✅ | ✅ | | |
 | `posts.approve` | ✅ | ✅ | ✅ | | |
 | `engagement.read` (comments, inbox) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `engagement.reply`, hide, assign | ✅ | ✅ | ✅ | | |
+| `engagement.reply`, `engagement.hide`, `engagement.assign` | ✅ | ✅ | ✅ | | |
 | `engagement.approve_ai_reply` | ✅ | ✅ | ✅ | | |
 | `ai.use` | ✅ | ✅ | ✅ | ✅ | |
 | `automations.manage` | ✅ | ✅ | | | |
@@ -77,7 +93,19 @@ Rule from the Next.js docs that shapes this design: **every Server Action and ev
 | `analytics.export` | ✅ | ✅ | ✅ | | |
 | `audit.read` | ✅ | ✅ | | | |
 
-The matrix lives in one file, `src/lib/dal/permissions.ts`, as a typed map. The same file is used by the server checks and by `PermissionGate` in the UI.
+These are the 34 permission ids in the code. The matrix lives in one file, `lib/dal/permissions.ts`, as a typed map (`PERMISSION_MATRIX`). The file is pure and client-safe; the same map is used by the server checks and by `PermissionGate` in the UI.
+
+How the nuances of the original table are expressed in the code:
+
+- "Contributors delete their own media" → two ids, `media.delete_own` and `media.delete_any`; use `canDeleteMedia(role, { isOwn })`.
+- "Contributors submit for approval" → contributors do not hold `posts.schedule` or `posts.publish`; they hold `posts.submit_for_approval`. `mustSubmitForApproval(role)` is true for a role that can write posts but cannot schedule them.
+- "Edit / delete own post" → `canEditPost(role, { isOwn })`, `canDeletePost(role, { isOwn })`. There is no `posts.delete_own` id: a contributor's right to delete the own post comes from `posts.edit_own` (and RLS limits it to drafts).
+- "Not the owner's role" → `canChangeMemberRole`, `canRemoveMember`, `canInviteWithRole`, `assignableRoles`. Nobody is made owner through a role change; ownership moves only through "transfer ownership" (`workspace.transfer_ownership`, owner only).
+- "Hide", "assign" and "transfer ownership", which the original table listed without an id, have their own ids.
+
+`billing.manage` is defined, but there is no billing feature that checks it yet.
+
+Server entry points in `lib/dal/workspace.ts`: `authorizeAction(slug, permission)` for Server Actions (returns `UNAUTHENTICATED`, `NOT_FOUND` or `FORBIDDEN` as an `ActionResult`), `requireWorkspace` / `requireWorkspacePermission` for pages (not-found page when the caller is not a member or lacks the permission) and `requirePermission(ctx, permission)` (throws) for code that already holds a context. "Not a member" and "no such workspace" give the same answer.
 
 ### 4.2 Enforcement layers
 
@@ -94,38 +122,42 @@ The matrix lives in one file, `src/lib/dal/permissions.ts`, as a typed map. The 
 - IDs from the client are never trusted to belong to the current workspace. Queries always combine `id` **and** `workspace_id`.
 - The admin client bypasses RLS, so code using it must receive the `workspaceId` from a trusted source (the job row or a verified session), never from request input.
 - Storage paths start with the workspace ID and storage policies check it.
-- Realtime uses private channels with RLS on `realtime.messages`.
-- No `'use cache'` on tenant data. Next.js is pinned to 16.4.5 or later (cross-tenant cache fix).
-- Automated test: for each table, a user from workspace B tries select, insert, update and delete on workspace A's rows and must get nothing or an error.
+- Realtime uses private channels with RLS on `realtime.messages`; browsers can only receive (`DATABASE_SCHEMA.md` section 6.6).
+- No `'use cache'` on tenant data. As built, `'use cache'` is not used anywhere in the code. Next.js is 16.4.6 in `package.json` (16.4.5 or later has the cross-tenant cache fix).
+- The admin client may be imported only from `lib/**`, `app/api/**` and `features/**/worker.ts`; an ESLint rule (`no-restricted-imports` in `eslint.config.mjs`) enforces it.
+- Automated test: `supabase/tests/010_cross_tenant.sql` — for each tenant table, the owner of workspace B and the anonymous role try select, insert, update and delete on workspace A's rows and must get nothing or an error.
 
 ## 5. OAuth security (social account connections)
 
 | Risk | Control |
 |---|---|
-| CSRF on the callback (attacker links their account into the victim's workspace) | Random 32-byte `state`, stored hashed in `oauth_states`, bound to user and workspace, single use, 10-minute expiry. The callback also requires a valid session of the same user. |
-| Authorization code interception | PKCE (`S256`) on every platform that supports it. Verifier stored encrypted server-side. |
-| Open redirect after connect | Only stored relative `redirect_to` values are used. |
-| Redirect URI tampering | Exact redirect URIs registered at each platform; one per environment. |
+| CSRF on the callback (attacker links their account into the victim's workspace) | Random 32-byte `state`, stored only as SHA-256 in `oauth_states`, bound to user, workspace and platform, single use (one atomic `update`), 10-minute expiry (`lib/social/oauth/state.ts`). The callback requires a valid session of the same user. The state is consumed before the user is compared, so a state presented by the wrong user is burned. The workspace comes only from the consumed state row, never from the request, and membership and `accounts.connect` are checked again in the callback. |
+| Authorization code interception | **Built difference: PKCE is not used.** The code for it exists (`lib/social/oauth/pkce.ts`, encrypted verifier column), but `PLATFORM_USES_PKCE` in `lib/social/registry.ts` is `false` for all four built platforms (Facebook, Instagram, LinkedIn, YouTube): their server-side web flows authenticate the code exchange with the client secret (see `SOCIAL_API_INTEGRATIONS.md`). The exchange happens only on the server. |
+| Open redirect after connect | Only stored relative `redirect_to` values are used (database check constraint plus a check in code). |
+| Code or state leaking through a URL | Callback redirects carry only a short result code and are sent with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. A signed-out callback is not kept as the `next` target. Nothing logs the code, the state or a token. |
+| Redirect URI tampering | Exact redirect URIs registered at each platform; one per environment. (No platform app has been registered yet.) |
 | Over-broad access | Request only the scopes needed for enabled features; store `granted_scopes`; derive capabilities from what was actually granted. |
 | App secret exposure | Platform client secrets only in server environment variables. Token exchange only on the server. |
-| Wrong account selected | Explicit selection screen when several Pages or channels are returned. |
-| Leftover access after disconnect | Call the platform revoke endpoint where available, delete the credentials row, log the action. |
-| Platform compliance | Meta data-deletion callback, privacy policy and terms URLs, minimal data retention. |
+| Wrong account selected | Explicit selection screen when several Pages or channels are returned. Until the person has chosen, the token set waits encrypted on the consumed `oauth_states` row (bound to that row, user and workspace) and the browser sends back only the ids it picked. |
+| Leftover access after disconnect | `revokeAndDeleteCredentials()`: call the platform revoke endpoint where the adapter has one, then delete the credentials row whatever the platform answered; the account is marked `disconnected`, its pending jobs are cancelled, and `social_account.disconnected` is written to the audit log. |
+| Platform compliance | Meta data-deletion callback (`/api/webhooks/meta/data-deletion`: `signed_request` verified with HMAC-SHA256 in constant time against the Facebook and the Instagram app secret; a confirmation code is returned only after the deletion succeeded), public privacy, terms and data-deletion pages. |
+| Abuse of the connect start | 10 starts per hour per user (section 10). |
 
 ## 6. Encrypted credentials
 
 Full design: `DATABASE_SCHEMA.md` section 7. Summary:
 
-- AES-256-GCM, random IV per value, row ID as additional authenticated data.
-- Key versions in `TOKEN_ENCRYPTION_KEYS` (Vercel Secret environment variable); rotation without downtime.
-- Ciphertext in `social_account_credentials`: RLS on, no policies, grants revoked.
-- Decryption only in `src/lib/social/oauth/tokens.ts`.
-- Token refresh uses a per-account database lock (`refresh_locked_until`) so rotating refresh tokens are never used twice.
-- Tokens never appear in logs, errors, audit entries, API responses or client bundles. The logger redacts keys named like `token`, `secret`, `authorization`, `cookie`, `password`, and the HTTP wrapper logs only method, host, path template and status.
+- AES-256-GCM, random 12-byte IV per value, row ID as additional authenticated data (`lib/security/encryption.ts`).
+- Key versions in `TOKEN_ENCRYPTION_KEYS` (a JSON map of version → base64 32-byte key; `config/env.ts` refuses a key of another length and an active version without a key). New values use the active version; reads use the version stored in the value.
+- Rotation: `reencryptCredentials()` in `tokens.ts` re-encrypts one row with the active version. **Not built:** a job or script that runs it over all rows, so "rotation without downtime" is designed but not finished.
+- Ciphertext in `social_account_credentials`: RLS on, no policies, grants revoked. A check constraint enforces the ciphertext format.
+- Social tokens are decrypted only in `lib/social/oauth/tokens.ts`; decrypted values leave the module wrapped in `Secret`.
+- Token refresh uses a per-account database lock (`refresh_locked_until`, 60 seconds, taken with one atomic `update`) so rotating refresh tokens are never used twice.
+- Tokens never appear in logs, errors, audit entries, API responses or client bundles. The logger (`lib/logger.ts`) replaces the whole value of any property whose name contains `token`, `secret`, `authorization`, `cookie`, `password`, `api key`, `credential`, `signature`, `verifier`, `private key` or `encryption key`; it also masks email addresses and `Bearer` / `Basic` values inside strings. The HTTP wrapper (`lib/social/http.ts`) logs only method, host, path template, status and duration, never the query string, headers or body.
 
 ## 7. Input validation
 
-- Every Server Action and Route Handler parses its input with a **Zod** schema from `src/lib/validations/` before any other work. Unknown keys are stripped.
+- Every Server Action and Route Handler parses its input with a **Zod** schema. The schemas live next to the feature in `features/<x>/schemas.ts`; shared pieces (workspace slug, ids) are in `lib/validations/common.ts`. Unknown keys are stripped. The workspace actions authorise first (`authorizeAction`: session → membership → permission) and validate the rest of the input after that, so a caller without access does not learn whether the input was valid.
 - `FormData` values are never used raw.
 - Text limits are enforced on the server (post content, names, AI prompts). Platform-specific limits come from the capability matrix.
 - IDs are validated as UUIDs. Enumerations use `z.enum`.
@@ -136,122 +168,144 @@ Full design: `DATABASE_SCHEMA.md` section 7. Summary:
 
 ## 8. CSRF
 
-- **Server Actions:** Next.js only accepts `POST` and compares the `Origin` header with the host. Session cookies are `SameSite=Lax`. Together these block cross-site form posts. `experimental.serverActions.allowedOrigins` is set only if a proxy domain requires it.
-- **Route Handlers that act for a signed-in user** are rare (the analytics export is the only one in version 1, and it is a read). Any future handler that changes state must require `POST` and verify `Origin` against the app URL with the helper in `lib/security/origin.ts`.
+- **Server Actions:** Next.js only accepts `POST` and compares the `Origin` header with the host. Together with the session cookie's `SameSite` setting this blocks cross-site form posts. `experimental.serverActions.allowedOrigins` is not set.
+- **Route Handlers that act for a signed-in user** are rare: the analytics export (a read) and the social OAuth callback (protected by `state`). Any future handler that changes state must require `POST` and verify `Origin` against the app URL with `verifyRequestOrigin()` in `lib/security/origin.ts`. The helper exists and is unit-tested; no route needs it yet.
 - **OAuth callbacks:** protected by `state`.
 - **Webhooks and cron:** no cookies involved; protected by signature or secret.
 - `GET` handlers never change state, with one documented exception: OAuth and email-confirmation callbacks, which are protected by single-use tokens.
 
 ## 9. XSS and content security
 
-- React escapes all rendered text. `dangerouslySetInnerHTML` is forbidden by an ESLint rule; the only exception is the tiny theme script, which is a static string.
-- Comments, messages, AI output and platform profile names are always rendered as plain text. Links inside them are created by a safe linkifier that only allows `http(s)` and adds `rel="noopener noreferrer nofollow"`.
-- Remote images (avatars, media previews) load through `next/image` with `images.remotePatterns` limited to Supabase Storage and the known platform CDNs.
-- Security headers set in `next.config.ts` (`headers()`), with a per-request nonce for the Content Security Policy set in `proxy.ts`:
+- React escapes all rendered text. `dangerouslySetInnerHTML` is forbidden by the ESLint rule `react/no-danger`; the only use is the tiny theme script in `app/layout.tsx`, which is a static string.
+- Comments, messages, AI output and platform profile names are always rendered as plain text. Links inside them are created by the safe linkifier in `features/engagement/linkify.ts`: it returns React nodes (never HTML), links only absolute `http(s)` URLs without a user name or password, and adds `rel="noopener noreferrer nofollow"`.
+- Remote images: `images.remotePatterns` in `next.config.ts` allows only the Supabase project's Storage path. **Built difference:** platform CDNs are not in the list, and `next/image` is not used by any component yet. Platform avatars come from many hosts, so `components/ui/avatar.tsx` renders them with a plain `<img>` (`loading="lazy"`, `referrerPolicy="no-referrer"`). The comment and inbox queries pass avatar addresses through `toSafeImageSrc()` (`https:` only); whether every other place that shows an avatar does the same was not verified.
+- Security headers are set for every path in `next.config.ts` (`headers()`):
 
-| Header | Value (starting point) |
-|---|---|
-| `Content-Security-Policy` | `default-src 'self'; script-src 'self' 'nonce-…' 'strict-dynamic'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://<project>.supabase.co https://<platform CDNs>; connect-src 'self' https://<project>.supabase.co wss://<project>.supabase.co; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` |
-| `Strict-Transport-Security` | `max-age=63072000; includeSubDomains; preload` |
-| `X-Content-Type-Options` | `nosniff` |
-| `Referrer-Policy` | `strict-origin-when-cross-origin` |
-| `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` |
-| `X-Frame-Options` | `DENY` |
+| Header | Value | State |
+|---|---|---|
+| `Strict-Transport-Security` | `max-age=63072000; includeSubDomains; preload` | Built |
+| `X-Content-Type-Options` | `nosniff` | Built |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` | Built |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` | Built |
+| `X-Frame-Options` | `DENY` | Built |
+| `Content-Security-Policy` | Design: `default-src 'self'; script-src 'self' 'nonce-…' 'strict-dynamic'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://<project>.supabase.co https://<platform CDNs>; connect-src 'self' https://<project>.supabase.co wss://<project>.supabase.co; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` | **Not built** |
 
-The CSP is first deployed in report-only mode in preview, then enforced.
+**The Content Security Policy is not implemented.** No CSP header is sent and `proxy.ts` creates no nonce; the comment in `next.config.ts` only points at this section. Until it exists, `X-Frame-Options: DENY` is the only framing protection, and the inline theme script in the root layout has no nonce. When it is added: report-only first in preview, then enforced; note that the avatar `<img>` hosts and the inline theme script both need to be allowed for.
 
 ## 10. Rate limiting (without Redis)
 
 | Layer | Tool | Protects |
 |---|---|---|
-| Edge | Vercel WAF rate-limit rules (Pro: up to 40 rules; fixed window; by IP) | `/login`, `/register`, `/forgot-password`, `/api/webhooks/*`, general flood protection |
-| Auth | Supabase Auth built-in limits + CAPTCHA | Credential stuffing, email flooding |
-| Application | `private.check_rate_limit(key, max, window)` on Postgres (`rate_limit_counters`) | Per-user and per-workspace limits on Server Actions |
-| Plan | `usage_counters` + `assertWithinLimit()` | Monthly quotas (AI credits, scheduled posts) |
-| Outbound | Per-account platform budget tracked from response headers | Staying inside each platform's limits |
+| Edge | Vercel WAF rate-limit rules (Pro: up to 40 rules; fixed window; by IP) | `/login`, `/register`, `/forgot-password`, `/api/webhooks/*`, general flood protection. **Not configured:** nothing is deployed |
+| Auth | Supabase Auth built-in limits. CAPTCHA is **not built** | Credential stuffing, email flooding |
+| Application | `rateLimit(name, subjectId)` in `lib/security/rate-limit.ts` → `check_rate_limit` on Postgres (`rate_limit_counters`) | Per-user and per-workspace limits on Server Actions and the export route. **Built** |
+| Plan | `assertWithinLimit()` in `features/billing/limits.ts` (metrics: members, social accounts, automations, scheduled posts, AI credits, storage), `consume_ai_credits()` (`lib/ai/usage.ts`), and the limit check inside `schedule_post()` | Plan limits. **Built**; the limit values in the plan rows are placeholders |
+| Outbound | The HTTP wrapper parses `Retry-After` and the `x-rate-limit-*` headers of every platform answer and the adapters turn them into a retry time on the error | Backing off when a platform says so. **Built difference:** there is no stored per-account budget that is counted down before a call |
 
-Default application limits (tunable in `src/config/limits.ts`):
+Application limits as built (`RATE_LIMITS` in `config/limits.ts`). Fixed windows aligned to the epoch; the counter key is `<rule>:<scope>:<id>`:
 
-| Action | Limit |
-|---|---|
-| AI generation | 20 per minute per user; monthly credits per plan |
-| Post create or update | 60 per minute per user |
-| Start OAuth connect | 10 per hour per user |
-| Team invitations | 20 per hour per workspace |
-| Comment or message reply | 30 per minute per user |
-| Data export | 5 per hour per user |
+| Rule | Limit | Applied in |
+|---|---|---|
+| `aiGeneration` | 20 per minute per user (plus monthly credits per plan) | every AI Studio generation and AI reply suggestion through `features/ai-studio/run-ai.ts`; `predictDraftAction` in `features/predictions/actions.ts` |
+| `postWrite` | 60 per minute per user | posts: create, update, delete, duplicate, submit for approval, approve, reject; scheduler: schedule, reschedule, cancel, publish now, retry, resolve verification; media: create upload, complete upload, update, delete; AI Studio: `createDraftFromAiAction`, `createCampaignDraftsAction` |
+| `oauthConnectStart` | 10 per hour per user | `startConnectAction` |
+| `teamInvitation` | 20 per hour per workspace | `inviteMemberAction`, `resendInvitationAction` |
+| `engagementReply` | 30 per minute per user | `replyToCommentAction`, `hideCommentAction`, `deleteCommentAction`; `sendMessageAction`; `approveSuggestionAction`, `rejectSuggestionAction` |
+| `dataExport` | 5 per hour per user | `GET /api/exports/analytics` (answers `429` with `Retry-After`) |
+
+A refused action returns `RATE_LIMITED` with `retryAfterSeconds` (the seconds left in the window) and is written to the server log.
+
+**The limiter fails open:** when the counter cannot be reached, the action is allowed and the problem is logged. The limits protect against abuse, they are not an authorization check, and a database problem must not also lock every user out of writing.
+
+No application rate limit is applied to: the auth actions (Supabase Auth limits only), workspace create / update / delete, role changes and member removal, assigning or changing the status of comments and conversations, profile and settings, notifications, and the automation actions.
 
 A Postgres counter costs one small write per protected action. That is acceptable for these volumes; it is not used on read paths.
 
-Note: a WAF rule that challenges or denies can also block cron and webhook calls. Those paths are excluded from challenge rules and rely on their own authentication.
+Note for when WAF rules are added: a rule that challenges or denies can also block cron and webhook calls. Those paths must be excluded from challenge rules; they rely on their own authentication.
 
 ## 11. Webhook signature validation
 
 | Platform | Check |
 |---|---|
-| Meta (Facebook, Instagram, Threads, WhatsApp) | `X-Hub-Signature-256` = `sha256=` + HMAC-SHA256(raw body, app secret). GET verification handshake with `hub.verify_token` → echo `hub.challenge`. |
-| Telegram | `X-Telegram-Bot-Api-Secret-Token` equals the random secret stored for that bot. |
-| LinkedIn | Signature and challenge as described on the LinkedIn webhook page (confirm at build time). |
-| X | As described for the X Activity API (confirm at build time). |
-| YouTube PubSubHubbub | Verify the hub challenge; use `hub.secret` so notifications carry an HMAC signature. |
+| Meta (Facebook, Instagram) | **Built.** `X-Hub-Signature-256` = `sha256=` + lower-case hex HMAC-SHA256(raw body, app secret). GET verification handshake with `hub.mode=subscribe` and `hub.verify_token` (compared in constant time) → echo `hub.challenge`. (`lib/social/meta-shared/webhooks.ts`) |
+| LinkedIn | **Built, not verified against a real app.** Header `X-LI-Signature` = bare lower-case hex of HMAC-SHA256 over the string `"hmacsha256=" + <raw body>`, keyed with the client secret (the Company Pages app's secret and the member app's secret are both tried). GET validation: `?challengeCode=…` is answered with `{ challengeCode, challengeResponse }`, where the response is the HMAC of the code. Only codes made of `A–Z a–z 0–9 _ -` (1–128 characters) are signed, because the same secret signs deliveries and a caller-chosen string must never be able to form a valid delivery signature. LinkedIn push needs an approved webhook use case; until then comments are polled. |
+| YouTube PubSubHubbub | **Built, not verified against a real hub.** `X-Hub-Signature: sha1=<hex>` = HMAC-SHA1(raw body, `hub.secret`). The secret is `YOUTUBE_PUSH_SECRET` when set (at least 32 characters), otherwise a value derived one-way from the Google client secret. The GET challenge is echoed only when the topic is the feed of a channel that is connected (subscribe) or no longer connected (unsubscribe), so nobody else can switch a connected channel's push off. A notification is treated as a hint; the video is re-read through the Data API. |
+| Meta data-deletion callback | **Built.** `POST /api/webhooks/meta/data-deletion`: `signed_request` = `<base64url signature>.<base64url payload>`, HMAC-SHA256 of the encoded payload with the app secret, compared in constant time. |
+| Threads, WhatsApp, Telegram, X | **Not built.** There is no adapter for these platforms, so the webhook route answers `404` for them. |
 
-Common rules:
-1. Read the raw body with `await request.text()` **before** parsing JSON. Compute the signature on those exact bytes.
-2. Compare with `crypto.timingSafeEqual`.
-3. On failure return `401` and store nothing.
-4. On success store the event in `webhook_events` with a unique dedupe key, return `200` at once, process in `after()`.
-5. Processing is idempotent: comments and messages are upserted on their external IDs.
-6. The route maps the event to a social account by the platform's account ID. Unknown accounts are ignored.
+Common rules, as built in `app/api/webhooks/[platform]/route.ts`:
+1. A platform that is unknown, switched off (`ENABLED_PLATFORMS`) or has no webhook support answers `404`.
+2. Read the raw body with `await request.text()` **before** parsing. Compute the signature on those exact bytes. A body over 2,000,000 characters answers `413`.
+3. Compare with `crypto.timingSafeEqual` (inside the adapter's `verifyWebhook`).
+4. On a wrong signature return `401` and store nothing. A failed GET handshake answers `403`.
+5. On success store the events in `webhook_events` (one row per normalised event, unique on platform + dedupe key; a delivery with no event the app handles is stored once by the hash of its body with status `ignored`), return `200 { received: true }` at once, process the new rows in `after()`. If the events cannot be stored, answer `503` so the platform delivers again.
+6. Processing is idempotent: a duplicate delivery stores nothing new; comments are upserted on their external IDs and messages go through `ingest_message()`.
+7. A failed event is retried by the engagement sync job with back-off (`webhook_events.attempts` / `next_attempt_at`).
+8. The event is mapped to a social account by the platform's account ID. Unknown accounts are ignored.
 
 ## 12. Cron endpoint protection
 
-- All `/api/cron/*` routes require `Authorization: Bearer <CRON_SECRET>`; compared in constant time; `401` otherwise.
-- `CRON_SECRET` is at least 32 random bytes, used for nothing else, and stored in Vercel (Secret type) and in Supabase Vault.
-- Changing it needs a redeploy on Vercel (the value is captured at build time for Vercel Cron) and an update in Vault. The route accepts `CRON_SECRET` **and** an optional `CRON_SECRET_PREVIOUS` so rotation has no gap.
-- Cron routes are excluded from the `proxy.ts` matcher and are not listed in any sitemap or client code.
-- Every cron route is idempotent and safe under overlapping runs (database locks).
-- Preview deployments do not receive cron calls (the Vault URL points at production only).
+- All seven `/api/cron/*` routes (`publish`, `run-automations`, `sync-engagement`, `refresh-tokens`, `sync-analytics`, `train-predictions`, `cleanup`) go through one entry point, `handleCronRequest()` in `lib/cron/run-job.ts`: verify the secret first → answer `202 { accepted: true, runId }` at once → run the job in `after()` → record a heartbeat row. Each route accepts `POST` (pg_cron) and `GET` (Vercel Cron).
+- The check (`lib/security/cron-auth.ts`) requires `Authorization: Bearer <CRON_SECRET>`; `401 { error: "unauthorized" }` otherwise. Both sides are reduced to a fixed-length HMAC before `timingSafeEqual`, so the comparison time does not depend on the length or content of either value. When no secret is configured every call is rejected.
+- `CRON_SECRET` must be at least 32 characters (`config/env.ts`), is used for nothing else, and is meant to be stored in Vercel (Secret type) and in Supabase Vault (`cron_secret`, next to `app_base_url`).
+- Changing it needs a redeploy on Vercel (the value is captured at build time for Vercel Cron) and an update in Vault. The route accepts `CRON_SECRET` **and** an optional `CRON_SECRET_PREVIOUS` so rotation has no gap; every candidate is checked without stopping early.
+- Cron routes are excluded from the `proxy.ts` matcher and are not referenced by client code.
+- Every cron route is meant to be idempotent and safe under overlapping runs (database locks, `for update skip locked`).
+- A failed job stores only the error's name in the heartbeat row; details stay in the server log.
+- Preview deployments do not receive cron calls (the Vault URL points at production only). Not exercised: nothing is deployed and no Vault secret has been set on a hosted project.
 
 ## 13. Secrets and environment variables
 
 | Rule | Detail |
 |---|---|
 | Public vs secret | Only values that are safe in a browser get the `NEXT_PUBLIC_` prefix: Supabase URL, publishable key, app URL, enabled auth providers. |
-| Server-only | Everything else. Read through `src/config/env.ts`, which validates all variables with Zod at startup and exports a typed object. Feature code never reads `process.env` directly. |
-| Storage | Vercel environment variables, type "Secret" for all secrets, separate values for Production and Preview. Local values in `.env.local` (git-ignored). |
+| Server-only | Everything else. Read through `config/env.ts` (`server-only`), which validates all variables with Zod and exports a typed object; the browser-safe values are in `config/env.client.ts`. Parsing is lazy, and `instrumentation.ts` validates at server start (not during `next build`). Every secret is optional at parse time so the app starts locally; code that needs one calls `requireEnv('NAME')`, which throws an error naming the variable. Error messages name variables and never include values. An ESLint rule forbids `process.env` outside the two env files and a short list of config and test files. |
+| Storage | Vercel environment variables, type "Secret" for all secrets, separate values for Production and Preview (not set up yet: nothing is deployed). Local values in `.env.local` and `.env.development.local` (git-ignored; `.gitignore` ignores `.env*` except `.env.example`). |
 | Per environment | Different Supabase projects, different platform apps or redirect URIs, different encryption keys for production and non-production. |
+| Testing switch | `SOCIAL_API_BASE_URL_OVERRIDE` sends platform calls to the mock platform server. `config/env.ts` refuses to start with it set when `VERCEL_ENV` is `production`. |
 | Never | In Git, in client bundles, in logs, in error messages, in `seed.sql`. |
-| Scanning | Secret scanning on the GitHub repository and a pre-commit check for common key patterns. |
+| Scanning | Secret scanning on the GitHub repository and a pre-commit check for common key patterns. **Not set up** in this repository. |
 | Rotation | Documented steps for each secret in `DEPLOYMENT_GUIDE.md`. Rotate at once if a leak is suspected. |
 
 The full list is in the root `.env.example`.
 
 ## 14. Audit logs
 
-Written to `activity_logs` by server code. Append-only (a database trigger rejects update and delete). Readable by owners and admins in Settings → Audit log.
+Written to `activity_logs` by server code: `logActivity()` in `lib/audit/log.ts` (admin client) and `private.log_activity()` inside database functions. Append-only: database triggers reject update, delete and truncate for every role, including the secret key. Readable by owners and admins (`audit.read`) in Settings → Audit log.
+
+The action names the code writes today:
 
 | Area | Actions recorded |
 |---|---|
-| Auth and profile | Sign-in from a new device (later phase), password change, MFA change, account deletion |
-| Workspace | Created, updated, deleted, ownership transferred, plan changed |
-| Team | Invited, invitation revoked, joined, role changed, removed |
-| Social accounts | Connected, reconnected, disconnected, token refresh failed, moved to `needs_reauth` |
-| Posts | Created, edited, submitted, approved, rejected, scheduled, rescheduled, cancelled, deleted, published, failed, retried, marked as published manually |
-| Engagement | Reply sent, comment hidden or deleted, AI reply approved or rejected |
-| Automations | Created, changed, enabled, paused, auto-send enabled or disabled |
-| Data | Export downloaded |
-| Security | Permission denied on a mutation, webhook signature failure burst, rate limit exceeded repeatedly |
+| Auth and profile | `auth.password_changed` (Settings; account-level entry without a workspace). Not recorded: a password set through the reset link (server log only), sign-in from a new device, MFA change and account deletion (those features are not built) |
+| Workspace | `workspace.created`, `workspace.updated`, `workspace.deleted`, `workspace.ownership_transferred` (written by `set_member_role`). No "plan changed": there is no billing feature |
+| Team | `member.invited`, `invitation.resent`, `invitation.revoked`, `member.joined`, `member.role_changed` (written by `set_member_role`), `member.removed`, `member.left` |
+| Social accounts | `social_account.connected`, `social_account.reconnected`, `social_account.renamed`, `social_account.disconnected`, `social_account.token_refresh_failed`, `social_account.needs_reauth`, `social_account.data_deletion_requested` |
+| Media | `media.uploaded`, `media.updated`, `media.deleted` |
+| Posts | `post.created`, `post.edited`, `post.duplicated`, `post.submitted`, `post.approved`, `post.rejected`, `post.scheduled`, `post.rescheduled`, `post.schedule_cancelled`, `post.deleted`, `post.publish_requested`, `post.published`, `post.publish_failed`, `post.publish_missed`, `post.publish_retried`, `post.needs_verification`, `post.marked_published`, `post.verification_retried` |
+| Engagement | `comment.replied`, `comment.hidden`, `comment.unhidden`, `comment.deleted`, `message.sent`, `ai_reply.approved`, `ai_reply.rejected` |
+| AI and predictions | `ai.campaign_drafts_created`, `prediction.created`. Single AI generations are recorded in `ai_generations`, not in the audit log |
+| Automations | `automation.created`, `automation.updated`, `automation.deleted`, `automation.activated`, `automation.paused`, `automation.auto_paused`, `automation.auto_send_enabled`, `automation.auto_send_disabled` (the last two written by the database functions) |
+| Data | `analytics.exported` |
+| Security | **Built difference:** permission denials, rejected webhook signatures and rate-limit refusals are written to the server log (`lib/logger.ts`), not to `activity_logs`. There is no burst or repeat detection |
 
-Each entry stores actor, action, entity, before/after summary, IP address and user agent. It never stores tokens, passwords or full message bodies.
+Each entry stores actor, actor type (`user`, `system`, `automation`, `webhook`), action, entity, a metadata summary, IP address (first address of `X-Forwarded-For`, or `X-Real-IP`, only when it is a real IP address) and user agent (cut to 512 characters). Entries written by database functions have no IP address or user agent.
+
+What `logActivity()` guarantees:
+
+- It never stores tokens, passwords or message bodies: metadata keys that look secret (the logger's rule, section 6) become `[REDACTED]`, and content keys (`body`, `content`, `text`, `message`, `caption`, `html`, `comment`, `reply`, `prompt`, `raw`) become `[OMITTED]`. Strings are cut at 500 characters, arrays at 50 items, depth at 5.
+- The action name must match the same pattern as the database check constraint, or the entry is refused.
+- It never throws: a failed audit write is logged and the action continues. An audit entry is therefore best effort, not transactional with the change it describes (the entries written inside database functions are transactional).
 
 ## 15. Additional controls
 
-- **Dependencies:** minimal list; lockfile committed; `npm audit` and automated update pull requests; new dependencies need a reason in the pull request.
-- **Supabase project hardening:** enforce SSL, restrict exposed schemas to `public` (and `storage`), keep `private` unexposed, enable leaked-password protection and CAPTCHA, custom SMTP, review the Security Advisor before each release, enable Point-in-Time Recovery when the plan allows.
-- **Error messages:** generic for users, detailed in server logs with a digest.
-- **Privacy:** store only the platform data needed for the features; documented retention periods; data export and deletion per workspace.
-- **Backups:** Supabase daily backups (Pro, 7 days). A restore drill is part of the launch checklist.
-- **Incident response:** if tokens may be exposed — rotate the encryption key version, force all accounts to `needs_reauth`, revoke at platforms where possible, notify affected workspaces.
+- **Dependencies:** minimal list (ten runtime dependencies in `package.json`); lockfile committed; new dependencies need a reason in the pull request. `npm audit` in CI and automated update pull requests are **not set up**.
+- **Supabase project hardening** (a checklist for the first hosted deployment; none of it has been done, because the hosted project has no schema applied): enforce SSL, restrict exposed schemas to `public` (and `storage`), keep `private` unexposed, enable leaked-password protection and CAPTCHA, custom SMTP, review the Security Advisor before each release, enable Point-in-Time Recovery when the plan allows. Locally, `supabase/config.jsonc` exposes only `public` and `graphql_public`.
+- **Error messages:** generic for users, detailed in server logs with a digest (`onRequestError` in `instrumentation.ts` logs route and digest, never request headers or the query string).
+- **Notifications that cannot be switched off** (`ALWAYS_DELIVERED_NOTIFICATIONS` in `lib/notifications/preferences.ts`): `account.needs_reauth` (and the older `account_needs_reauth`) — a connected account stopped working and its posts are paused — and every `invitation.*` type. Both channels count as switched on for them whatever the user's settings say (an email is still sent only when the calling code asks `notify()` for one). A notification type that belongs to no settings category is also always delivered, so a switch never swallows something the user was not asked about. Everything else follows the five category switches (publishing, approvals, accounts, team, limits; both channels on by default). The invitation email itself is not a notification and has no switch.
+- **Privacy:** store only the platform data needed for the features; documented retention periods (`DATABASE_SCHEMA.md` section 10). Built: the Meta data-deletion callback, CSV export of analytics, soft delete of a workspace. **Not built:** a full data export per workspace, hard delete of a workspace's rows and files, deletion of a user account.
+- **Backups:** Supabase daily backups (Pro, 7 days). A restore drill is part of the launch checklist. Not applicable yet: no hosted data exists.
+- **Incident response:** if tokens may be exposed — rotate the encryption key version, force all accounts to `needs_reauth`, revoke at platforms where possible, notify affected workspaces. The key rotation step needs the re-encrypt job that is not built yet (section 6). `PUBLISHING_PAUSED=true` is the environment switch for pausing publishing during an incident.
 
 ## 16. Performance requirements
 
@@ -272,27 +326,31 @@ Each entry stores actor, action, entity, before/after summary, IP address and us
 |---|---|
 | Server-side rendering | Pages are Server Components. Data is fetched on the server, in parallel (`Promise.all`), close to where it is used. |
 | Streaming | Each slow widget has its own `<Suspense>` with a skeleton; the shell paints first (partial prerendering is the default with Cache Components). |
-| Client JavaScript | `'use client'` only on interactive leaves. Heavy client parts (calendar, charts, composer preview, command palette) load with `next/dynamic`. |
+| Client JavaScript | `'use client'` only on interactive leaves. Design: heavy client parts (calendar, charts, composer preview, command palette) load with `next/dynamic`. **Not built:** `next/dynamic` is not used anywhere in the code. |
 | Pagination | Keyset (cursor) pagination on `(created_at, id)` or the relevant sort column for every list. Default page size 25, maximum 100. No `offset` on large tables. No unbounded queries. |
 | Database indexes | Every foreign key, every RLS column, and every filter + sort combination used by a list has an index (listed per table in `DATABASE_SCHEMA.md`). Partial indexes for queue tables. |
 | Efficient queries | Select named columns, never `*`. Fetch related rows with a single nested select or an RPC, never a loop of queries. Aggregations for the dashboard and analytics run in SQL functions, not in JavaScript. |
 | RLS performance | `(select auth.uid())` wrapping, set-based membership helper, `to authenticated`, explicit filters in every query. |
-| Caching | Public and marketing data: `'use cache'` with `cacheLife`. Tenant data: not cached (decision D8). Static assets: immutable caching by Vercel. |
+| Caching | Tenant data: not cached (decision D8). Static assets: immutable caching by Vercel. Design for public and marketing data: `'use cache'` with `cacheLife`; as built, `'use cache'` is not used anywhere (`cacheComponents` is on in `next.config.ts`). |
 | Analytics reads | Charts read pre-aggregated daily rows from `analytics_snapshots`; nothing calls a platform API during page render. |
-| Images | `next/image` with explicit sizes; thumbnails for the media grid (Supabase image transformations on Pro, or pre-generated thumbnails stored at upload time). |
+| Images | Design: `next/image` with explicit sizes; thumbnails for the media grid (Supabase image transformations on Pro, or pre-generated thumbnails stored at upload time). As built, no component uses `next/image` (section 9); how the media grid loads its previews was not verified for this document. |
 | Lazy loading | Images below the fold, long lists rendered in pages, drawers and dialogs mounted when opened. |
-| Fonts | `next/font` (self-hosted, no layout shift). |
+| Fonts | `next/font` (Inter and JetBrains Mono in `app/layout.tsx`; self-hosted, no layout shift). |
 | Error boundaries | `error.tsx` per route segment and `global-error.tsx` at the root. One failing widget must not blank the page. |
 | Loading skeletons | `loading.tsx` per route segment and skeleton fallbacks for every `<Suspense>`. |
 | Background work | Anything slow (publishing, sync, AI batch, training) runs in cron-triggered handlers, never in a user's request. |
-| React Compiler | Enabled (`reactCompiler: true`) after Phase 1 if the test suite stays green; otherwise left off. |
+| React Compiler | Left off: `reactCompiler` is not set in `next.config.ts`. |
 
 ### 16.3 Verification
+
+**None of the targets in 16.1 has been measured.** Nothing is deployed, so there are no real-user numbers, and no load test or volume seed exists in the repository. The steps below are still to do:
 
 - `EXPLAIN (ANALYZE)` reviewed for every list query against a seeded database with realistic volume (for example 100,000 posts, 1,000,000 snapshot rows).
 - Supabase Performance Advisor and index advisor checked before each release.
 - Vercel Speed Insights for real-user Web Vitals.
-- A bundle-size check in CI flags unexpected growth of client JavaScript.
+- A bundle-size check in CI flags unexpected growth of client JavaScript (not set up).
+
+What is checked automatically today: the pgTAP file `001_schema_security.sql` has an index section (section "8. Indexes"), and CI builds the app.
 
 ## 17. Security review checklist (every pull request)
 

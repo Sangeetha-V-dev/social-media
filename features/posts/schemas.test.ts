@@ -9,6 +9,7 @@ import {
   createPostSchema,
   postFiltersSchema,
   postIdSchema,
+  approvePostSchema,
   rejectPostSchema,
   updatePostSchema,
   validatePostSchema,
@@ -143,11 +144,19 @@ describe("postIdSchema and rejectPostSchema", () => {
   });
 
   it("need a reason of 1 to 500 characters", () => {
-    const base = { workspaceSlug: "acme", postId: POST };
+    const base = { workspaceSlug: "acme", postId: POST, expectedUpdatedAt: "2026-11-30T10:00:00.123456+00:00" };
     expect(rejectPostSchema.safeParse(base).success).toBe(false);
     expect(rejectPostSchema.safeParse({ ...base, reason: "   " }).success).toBe(false);
     expect(rejectPostSchema.safeParse({ ...base, reason: "x".repeat(501) }).success).toBe(false);
     expect(rejectPostSchema.parse({ ...base, reason: "  Shorten the intro.  " }).reason).toBe("Shorten the intro.");
+  });
+
+  it("need the version the reviewer saw for a decision", () => {
+    const base = { workspaceSlug: "acme", postId: POST };
+    expect(approvePostSchema.safeParse(base).success).toBe(false);
+    expect(approvePostSchema.safeParse({ ...base, expectedUpdatedAt: "" }).success).toBe(false);
+    expect(approvePostSchema.safeParse({ ...base, expectedUpdatedAt: "2026-11-30T10:00:00.123456+00:00" }).success).toBe(true);
+    expect(rejectPostSchema.safeParse({ ...base, reason: "Shorten the intro." }).success).toBe(false);
   });
 });
 

@@ -41,7 +41,12 @@ import { schedulePublishRun } from "./worker";
  *
  * - The browser sends a wall-clock time and a zone; the UTC instant is computed HERE.
  * - State changes only through the database functions (`schedule_post`, …), called with the
- *   caller's session, so the database checks the role again.
+ *   caller's session, so the database checks the role again. `schedule_post` also holds the
+ *   approval rule and the plan limit, and `schedule_post`, `reschedule_post` and
+ *   `cancel_scheduled_post` write their own audit entries (`post.scheduled`,
+ *   `post.rescheduled`, `post.schedule_cancelled`) in the same transaction. Those entries are
+ *   not written here again; they carry no IP address or user agent, which the database does
+ *   not know.
  * - Ids from the browser are first read together with the workspace id of the verified
  *   membership; an id of another workspace is "not found".
  * - Nothing here talks to a platform. "Publish now" and "Retry" queue the job and start the
@@ -56,6 +61,7 @@ const APPROVAL_REQUIRED =
 
 const SCHEDULE_REASONS: Record<string, RpcReasonMessage> = {
   post_not_found: NOT_FOUND,
+  approval_required: APPROVAL_REQUIRED,
   role_not_allowed: "Your role does not allow scheduling or publishing posts. Submit the post for approval instead.",
   post_not_schedulable: "This post is already scheduled, being published or published. Reload the page to see its status.",
   scheduled_at_in_past: { message: "That time has already passed. Choose a later time.", field: "localDateTime" },
@@ -203,12 +209,6 @@ export async function schedulePostAction(input: SchedulePostInput): Promise<Acti
   });
   if (error) return rpcErrorToResult(error, SCHEDULE_REASONS);
 
-  await logActivity(
-    ctx,
-    "post.scheduled",
-    { type: "post", id: post.id },
-    { title: post.title, scheduled_at: time.dto.scheduledAt, timezone: time.dto.timezone, utc_offset: time.dto.offsetLabel },
-  );
   revalidateScheduling(ctx, post.id);
   return ok({ postId: post.id, ...time.dto });
 }
@@ -242,12 +242,6 @@ export async function reschedulePostAction(input: SchedulePostInput): Promise<Ac
   });
   if (error) return rpcErrorToResult(error, SCHEDULE_REASONS);
 
-  await logActivity(
-    ctx,
-    "post.rescheduled",
-    { type: "post", id: post.id },
-    { title: post.title, scheduled_at: time.dto.scheduledAt, timezone: time.dto.timezone, utc_offset: time.dto.offsetLabel },
-  );
   revalidateScheduling(ctx, post.id);
   return ok({ postId: post.id, ...time.dto });
 }
@@ -271,7 +265,6 @@ export async function cancelScheduledPostAction(input: PostActionInput): Promise
   const { error } = await ctx.supabase.rpc("cancel_scheduled_post", { p_post_id: post.id });
   if (error) return rpcErrorToResult(error, SCHEDULE_REASONS);
 
-  await logActivity(ctx, "post.schedule_cancelled", { type: "post", id: post.id }, { title: post.title, status: post.status });
   revalidateScheduling(ctx, post.id);
   return ok();
 }
@@ -313,6 +306,7 @@ export async function publishNowAction(input: PostActionInput): Promise<ActionRe
   });
   if (error) return rpcErrorToResult(error, SCHEDULE_REASONS);
 
+  // `schedule_post` wrote `post.scheduled`; this entry says that it was "Publish now".
   await logActivity(ctx, "post.publish_requested", { type: "post", id: post.id }, { title: post.title, requested_at: scheduledAt });
   // One publishing code path: the job is in the queue; the publisher takes it from there.
   schedulePublishRun({ kind: "publish_now", postId: post.id });

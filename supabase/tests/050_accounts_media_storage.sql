@@ -25,13 +25,14 @@ select is(tests.run_as('a_owner', $$insert into public.social_accounts (workspac
   values (tests.id('ws_a'), 'x', 'user', 'self-made', 'Self made')$$), 'error:42501',
   'social_accounts: no insert with a user session (OAuth callback only)');
 
--- a_account2 has no posts, so it can really be deleted.
+-- Migration 18: no hard delete with a user session (a_account2 has no posts, so
+-- only the missing privilege stops it). Disconnecting keeps the row.
 select is(tests.run_as(u, $$delete from public.social_accounts where id = tests.id('a_account2')$$),
   expected, format('social_accounts: delete by %s -> %s', u, expected))
-from (values ('a_owner', 'rows:1'), ('a_admin', 'rows:1'), ('a_editor', 'rows:0'),
-             ('a_contributor', 'rows:0'), ('a_viewer', 'rows:0')) t (u, expected);
-select is(tests.run_as('a_owner', $$delete from public.social_accounts where id = tests.id('a_account')$$),
-  'error:23503', 'social_accounts: an account with post history cannot be deleted');
+from (values ('a_owner', 'error:42501'), ('a_admin', 'error:42501'), ('a_editor', 'error:42501'),
+             ('a_contributor', 'error:42501'), ('a_viewer', 'error:42501')) t (u, expected);
+select is(tests.run_as('service_role', $$delete from public.social_accounts where id = tests.id('a_account')$$),
+  'error:23503', 'social_accounts: an account with post history cannot be deleted, not even by the server');
 
 select throws_ok($$insert into public.social_accounts (workspace_id, platform, account_type, external_account_id, display_name)
   values (tests.id('ws_a'), 'facebook', 'page', 'ext-a', 'Duplicate')$$, '23505', null,
@@ -162,7 +163,13 @@ from (values ('a_owner', 'rows:1'), ('a_viewer', 'rows:1'), ('b_owner', 'rows:1'
 select is(tests.run_as('b_owner', format($$select 1 from storage.objects where bucket_id = 'media' and name like %L$$, tests.id('ws_a')::text || '/%')),
   'rows:0', 'storage media: owner of B sees no file of A');
 
-select is(tests.run_as(u, format($$insert into storage.objects (bucket_id, name) values ('media', %L)$$, tests.id('ws_a')::text || '/asset-2/new.png')),
+-- Migration 18: an upload needs a row the caller reserved for exactly that path.
+insert into public.media_assets (workspace_id, uploaded_by, storage_path, file_name, mime_type, kind, size_bytes)
+select tests.id('ws_a'), tests.id(u), tests.id('ws_a')::text || '/asset-2-' || u || '/new.png', 'new.png', 'image/png', 'image', 1
+from unnest(array['a_owner', 'a_admin', 'a_editor', 'a_contributor']) u;
+
+select is(tests.run_as(u, format($$insert into storage.objects (bucket_id, name) values ('media', %L)$$,
+                                 tests.id('ws_a')::text || '/asset-2-' || u || '/new.png')),
   expected, format('storage media: upload into A by %s -> %s', u, expected))
 from (values ('a_owner', 'rows:1'), ('a_admin', 'rows:1'), ('a_editor', 'rows:1'), ('a_contributor', 'rows:1'),
              ('a_viewer', 'error:42501'), ('b_owner', 'error:42501'), ('outsider', 'error:42501'), ('anon', 'error:42501')) t (u, expected);

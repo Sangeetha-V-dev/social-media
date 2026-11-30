@@ -124,6 +124,11 @@ export type ExecutorDeps = {
   createSuggestion(input: SuggestionInput): Promise<{ id: string }>;
   /** Takes one slot of today's auto-send cap atomically. False when the cap is reached. */
   reserveAutoSend(workflowId: string, dailyCap: number): Promise<boolean>;
+  /**
+   * Gives a reserved slot back, for a send that certainly did not happen. False when the
+   * counter could not be changed (the slot then stays used).
+   */
+  releaseAutoSend(workflowId: string): Promise<boolean>;
   /** Sends through the adapter and stores the reply as the account's own (automation) comment. */
   sendCommentReply(ctx: ActionContext, account: ActionAccount, target: CommentTarget, text: string): Promise<{ externalId: string }>;
   /** Sends through the adapter and stores the message with `sender_type = 'automation'`. */
@@ -152,6 +157,23 @@ export function describeError(error: unknown): string {
     return error.name;
   }
   return "UnknownError";
+}
+
+/** Categories with which a platform says "no" before anything is published. */
+const REFUSED_BEFORE_SENDING: readonly string[] = ["auth", "rate_limit", "validation", "quota", "media"];
+
+/**
+ * True when a failed send certainly published nothing: the platform refused the request, or
+ * the step failed before the platform was called (no adapter, no usable token). A timeout, a
+ * gateway error or anything unexpected is NOT certain: the reply may be out, so the slot of
+ * the daily cap stays used.
+ */
+export function sendCertainlyDidNotHappen(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AutomationStoreError") return true;
+  if (error.name !== "SocialApiError") return false;
+  const category = (error as { category?: unknown }).category;
+  return typeof category === "string" && REFUSED_BEFORE_SENDING.includes(category);
 }
 
 // ---------------------------------------------------------------------------
@@ -335,7 +357,18 @@ export async function executeOutbound(
     if (target.kind === "comment") await deps.sendCommentReply(ctx, account, target, action.text);
     else await deps.sendMessage(ctx, account, target, action.text);
   } catch (error) {
-    return failed(`${platformName(account)} did not accept the ${target.kind === "comment" ? "reply" : "message"}: ${describeError(error)}`);
+    const what = target.kind === "comment" ? "reply" : "message";
+    const reason = `${platformName(account)} did not accept the ${what}: ${describeError(error)}`;
+    // A send that certainly did not happen must not use up the daily cap.
+    if (!sendCertainlyDidNotHappen(error)) {
+      return failed(`${reason} It still counts towards today's auto-send limit, because it is not certain that nothing was sent.`);
+    }
+    const released = await deps.releaseAutoSend(ctx.workflowId).catch(() => false);
+    return failed(
+      released
+        ? reason
+        : `${reason} It still counts towards today's auto-send limit: the slot could not be given back.`,
+    );
   }
   return {
     status: "succeeded",

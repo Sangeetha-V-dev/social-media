@@ -152,7 +152,24 @@ export const postIdSchema = z.object({
 
 export type PostIdInput = z.input<typeof postIdSchema>;
 
+/**
+ * `updatedAt` of the version the reviewer looked at. Required for a decision about a post:
+ * when the post, one of its variants or its media changed since then, the decision is refused
+ * with `CONFLICT` instead of applying to content the reviewer never saw.
+ */
+const reviewedVersionSchema = z
+  .string("Reload the page and review the post again")
+  .min(10, "Reload the page and review the post again")
+  .max(40, "Reload the page and review the post again");
+
+export const approvePostSchema = postIdSchema.extend({
+  expectedUpdatedAt: reviewedVersionSchema,
+});
+
+export type ApprovePostInput = z.input<typeof approvePostSchema>;
+
 export const rejectPostSchema = postIdSchema.extend({
+  expectedUpdatedAt: reviewedVersionSchema,
   reason: z
     .string()
     .trim()

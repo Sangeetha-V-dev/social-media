@@ -3,6 +3,7 @@ import { after } from "next/server";
 import { isPlatformId, type PlatformId } from "@/config/platforms";
 import { processWebhookEvent, storeWebhookDelivery } from "@/features/engagement/worker";
 import { logger } from "@/lib/logger";
+import { declaredBodyTooLarge } from "@/lib/security/body-size";
 import { verifyFacebookWebhookChallenge } from "@/lib/social/facebook";
 import { verifyInstagramWebhookChallenge } from "@/lib/social/instagram";
 import { buildLinkedInChallengeResponse } from "@/lib/social/linkedin";
@@ -24,6 +25,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
 
 /** Meta batches up to 1,000 updates per delivery; anything larger than this is not a webhook. */
 const MAX_BODY_CHARS = 2_000_000;
+/** The same bound for the declared size: a character is at least one byte. */
+const MAX_BODY_BYTES = MAX_BODY_CHARS;
 
 const NOT_FOUND = () => Response.json({ error: "not_found" }, { status: 404 });
 
@@ -114,6 +117,12 @@ export async function POST(request: Request, ctx: RouteContext<"/api/webhooks/[p
   const resolved = resolveWebhookAdapter(value);
   if (!resolved) return NOT_FOUND();
   const { platform, adapter } = resolved;
+
+  // Refused before a byte of the body is read when the sender declares more than a delivery
+  // can be. The check after reading stays as the backstop (the header can be missing or wrong).
+  if (declaredBodyTooLarge(request.headers, MAX_BODY_BYTES)) {
+    return Response.json({ error: "payload_too_large" }, { status: 413 });
+  }
 
   // The raw body, exactly as sent: the signature is computed over these bytes.
   const rawBody = await request.text();

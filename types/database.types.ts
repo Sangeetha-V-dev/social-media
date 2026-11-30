@@ -141,14 +141,14 @@ isOneToOne: false
                   ]
                 },"automation_runs": {
                   Row: {
-                    "created_at": string,"dedupe_key": string,"error_message": string | null,"finished_at": string | null,"id": string,"locked_by": string | null,"started_at": string | null,"status": string,"steps": NonNullable<Json>,"trigger_event": NonNullable<Json>,"updated_at": string,"workflow_id": string,"workspace_id": string
+                    "available_at": string | null,"created_at": string,"dedupe_key": string,"error_message": string | null,"finished_at": string | null,"id": string,"locked_by": string | null,"started_at": string | null,"status": string,"steps": NonNullable<Json>,"trigger_event": NonNullable<Json>,"updated_at": string,"workflow_id": string,"workspace_id": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "created_at"?: string,"dedupe_key": string,"error_message"?: string | null,"finished_at"?: string | null,"id"?: string,"locked_by"?: string | null,"started_at"?: string | null,"status"?: string,"steps"?: NonNullable<Json>,"trigger_event": NonNullable<Json>,"updated_at"?: string,"workflow_id": string,"workspace_id": string
+                    "available_at"?: string | null,"created_at"?: string,"dedupe_key": string,"error_message"?: string | null,"finished_at"?: string | null,"id"?: string,"locked_by"?: string | null,"started_at"?: string | null,"status"?: string,"steps"?: NonNullable<Json>,"trigger_event": NonNullable<Json>,"updated_at"?: string,"workflow_id": string,"workspace_id": string
                   }
                   Update: {
-                    "created_at"?: string,"dedupe_key"?: string,"error_message"?: string | null,"finished_at"?: string | null,"id"?: string,"locked_by"?: string | null,"started_at"?: string | null,"status"?: string,"steps"?: NonNullable<Json>,"trigger_event"?: NonNullable<Json>,"updated_at"?: string,"workflow_id"?: string,"workspace_id"?: string
+                    "available_at"?: string | null,"created_at"?: string,"dedupe_key"?: string,"error_message"?: string | null,"finished_at"?: string | null,"id"?: string,"locked_by"?: string | null,"started_at"?: string | null,"status"?: string,"steps"?: NonNullable<Json>,"trigger_event"?: NonNullable<Json>,"updated_at"?: string,"workflow_id"?: string,"workspace_id"?: string
                   }
                   Relationships: [
                     {
@@ -902,6 +902,9 @@ isOneToOne: false
 "analytics_top_posts":
 { Args: { "p_account_ids"?: (string)[],"p_from": string,"p_limit"?: number,"p_to": string,"p_workspace_id": string }; Returns: Json
                            },
+"approve_post":
+{ Args: { "p_expected_updated_at"?: string,"p_post_id": string }; Returns: undefined
+                           },
 "cancel_scheduled_post":
 { Args: { "p_post_id": string }; Returns: undefined
                            },
@@ -910,7 +913,8 @@ isOneToOne: false
                            },
 "claim_automation_runs":
 { Args: { "p_batch_size": number,"p_worker_id": string }; Returns: {
-              "created_at": string,
+              "available_at": string | null,
+"created_at": string,
 "dedupe_key": string,
 "error_message": string | null,
 "finished_at": string | null,
@@ -1001,6 +1005,9 @@ isOneToOne: false
 "dashboard_summary":
 { Args: { "p_workspace_id": string }; Returns: Json
                            },
+"defer_automation_run":
+{ Args: { "p_run_id": string,"p_until": string }; Returns: undefined
+                           },
 "delete_workspace":
 { Args: { "p_workspace_id": string }; Returns: undefined
                            },
@@ -1080,10 +1087,13 @@ isOneToOne: false
 { Args: { "p_model_id": string }; Returns: undefined
                            },
 "reject_post":
-{ Args: { "p_post_id": string,"p_reason": string }; Returns: undefined
+{ Args: { "p_expected_updated_at"?: string,"p_post_id": string,"p_reason": string }; Returns: undefined
                            },
 "release_publish_jobs":
 { Args: { "p_job_ids": (string)[],"p_worker_id": string }; Returns: number
+                           },
+"release_rate_limit":
+{ Args: { "p_key": string,"p_window_seconds": number }; Returns: number
                            },
 "remove_member":
 { Args: { "p_member_id": string }; Returns: undefined

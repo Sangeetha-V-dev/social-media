@@ -7,6 +7,7 @@ import { env } from "@/config/env";
 import { siteConfig } from "@/config/site";
 import { assertWithinLimit } from "@/features/billing/limits";
 import {
+  databaseRefusal,
   internalFailure,
   rpcErrorToResult,
   validationFailure,
@@ -23,7 +24,7 @@ import {
   type Role,
 } from "@/lib/dal/permissions";
 import { getSession } from "@/lib/dal/session";
-import { authorizeAction, lookupWorkspace, type WorkspaceContext } from "@/lib/dal/workspace";
+import { authorizeAction, type WorkspaceContext } from "@/lib/dal/workspace";
 import { logger } from "@/lib/logger";
 import { sendEmail } from "@/lib/notifications/mailer";
 import { notify } from "@/lib/notifications/notify";
@@ -63,6 +64,12 @@ import {
  *
  * Ids from the browser are never trusted to belong to the workspace: every read and write
  * combines the id with the workspace id of the verified membership.
+ *
+ * Invitations are also guarded in the database (migration 18), for every way a write can
+ * arrive: the seat limit, "a closed invitation stays closed", and the audit entries
+ * `member.invited`, `invitation.resent`, `invitation.revoked` and `member.joined`. Those
+ * entries are written there, in the same transaction, and not again here. They carry no IP
+ * address, no user agent and no "email sent" flag: the database does not know them.
  */
 
 const UNIQUE_VIOLATION = "23505";
@@ -93,18 +100,35 @@ function teamPath(ctx: WorkspaceContext): string {
   return routes.workspace(ctx.workspace.slug).team();
 }
 
+/**
+ * Two counters: per user (an admin of several workspaces has one allowance) and per
+ * workspace (several admins of one workspace share one). The user is checked first, so a
+ * person who is over their own limit does not also use up the workspace's.
+ */
 async function checkInvitationRateLimit(ctx: WorkspaceContext) {
-  const limit = await rateLimit("teamInvitation", ctx.workspace.id);
+  const perUser = await rateLimit("teamInvitationByUser", ctx.user.id);
+  const limit = perUser.allowed ? await rateLimit("teamInvitation", ctx.workspace.id) : perUser;
   if (limit.allowed) return null;
 
   // The refusal is already in the server log (lib/security/rate-limit.ts).
   const minutes = Math.max(1, Math.ceil(limit.retryAfterSeconds / 60));
+  const who = perUser.allowed ? "This workspace has" : "You have";
   return fail(
     "RATE_LIMITED",
-    `This workspace has sent too many invitations in the last hour. Try again in about ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`,
+    `${who} sent too many invitations in the last hour. Try again in about ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`,
     { retryAfterSeconds: limit.retryAfterSeconds },
   ) as Extract<ActionResult<never>, { ok: false }>;
 }
+
+/** Refusals of the invitation trigger (`private.workspace_invitations_guard`). */
+const INVITATION_REASONS: Record<string, RpcReasonMessage> = {
+  max_members:
+    "This workspace has no free seat on its plan (pending invitations count too). Remove a member or an invitation, or upgrade the plan.",
+  expires_at_range: "The invitation could not be created. Try again.",
+  invitation_accepted: "This invitation is no longer pending. Reload the page.",
+  invitation_revoked: "This invitation is no longer pending. Reload the page.",
+  invitation_expired: "This invitation is no longer pending. Reload the page.",
+};
 
 /**
  * Emails the accept link. The text is the same for every address, so neither the email nor
@@ -191,19 +215,13 @@ export async function inviteMemberAction(
       "An invitation for this address is already pending. Resend or revoke it in the list of pending invitations.";
     return fail("CONFLICT", message, { fieldErrors: { email: [message] } });
   }
-  if (error) return internalFailure("Invitation could not be created", error);
+  if (error) return databaseRefusal(error, INVITATION_REASONS) ?? internalFailure("Invitation could not be created", error);
 
   const invitation = data ? toInvitationDto(data) : null;
   if (!invitation) return internalFailure("Invitation insert returned no row", {});
 
   const delivery = await deliverInvitation(ctx, email, role, token);
 
-  await logActivity(
-    ctx,
-    "member.invited",
-    { type: "workspace_invitation", id: invitation.id },
-    { email, role, email_sent: delivery.emailSent },
-  );
   revalidatePath(teamPath(ctx));
 
   return ok({ invitation, ...delivery });
@@ -211,7 +229,9 @@ export async function inviteMemberAction(
 
 /**
  * Sends a pending invitation again with a NEW token and a new 7-day expiry. The old link
- * stops working. Counts towards the invitation rate limit.
+ * stops working. Counts towards the invitation rate limits. Only a row that is still
+ * `pending` is refreshed; the database refuses a new token for a closed invitation, and an
+ * invitation whose time had run out needs a free seat again.
  */
 export async function resendInvitationAction(
   input: InvitationActionInput,
@@ -236,7 +256,7 @@ export async function resendInvitationAction(
     .select(INVITATION_COLUMNS)
     .maybeSingle();
 
-  if (error) return internalFailure("Invitation could not be re-sent", error);
+  if (error) return databaseRefusal(error, INVITATION_REASONS) ?? internalFailure("Invitation could not be re-sent", error);
   const invitation = data ? toInvitationDto(data) : null;
   if (!invitation) {
     return fail("NOT_FOUND", "This invitation is no longer pending. Reload the page.");
@@ -244,12 +264,6 @@ export async function resendInvitationAction(
 
   const delivery = await deliverInvitation(ctx, invitation.email, invitation.role, token);
 
-  await logActivity(
-    ctx,
-    "invitation.resent",
-    { type: "workspace_invitation", id: invitation.id },
-    { email: invitation.email, role: invitation.role, email_sent: delivery.emailSent },
-  );
   revalidatePath(teamPath(ctx));
 
   return ok(delivery);
@@ -273,15 +287,9 @@ export async function revokeInvitationAction(input: InvitationActionInput): Prom
     .select("id, email, role")
     .maybeSingle();
 
-  if (error) return internalFailure("Invitation could not be revoked", error);
+  if (error) return databaseRefusal(error, INVITATION_REASONS) ?? internalFailure("Invitation could not be revoked", error);
   if (!data) return fail("NOT_FOUND", "This invitation is no longer pending. Reload the page.");
 
-  await logActivity(
-    ctx,
-    "invitation.revoked",
-    { type: "workspace_invitation", id: data.id },
-    { email: data.email, role: data.role },
-  );
   revalidatePath(teamPath(ctx));
   return ok();
 }
@@ -299,17 +307,28 @@ const ACCEPT_REASONS: Record<string, RpcReasonMessage> = {
   invitation_accepted:
     "This invitation has already been used. If you accepted it, open the workspace from your workspace list.",
   workspace_not_found: "The workspace this invitation belongs to no longer exists.",
+  max_members:
+    "This workspace has no free seat on its plan. Ask a workspace admin to make room or to upgrade the plan, then use the link again.",
 };
 
 /**
  * Accepts an invitation for the signed-in user (database function `accept_invitation`:
- * single use, 7-day expiry, and the verified email of the user must match). Account-level.
+ * single use, 7-day expiry, the verified email of the user must match, and the plan must have
+ * a free seat). Account-level. The function writes `member.joined` itself.
  */
 export async function acceptInvitationAction(
   input: AcceptInvitationInput,
 ): Promise<ActionResult<AcceptInvitationResultDto>> {
   const user = await getSession();
   if (!user) return fail("UNAUTHENTICATED", "Sign in to accept the invitation.");
+
+  // Every try looks a token up: a signed-in account cannot be used to guess links.
+  const limit = await rateLimit("invitationAccept", user.id);
+  if (!limit.allowed) {
+    return fail("RATE_LIMITED", "Too many attempts. Wait a few minutes and open the invitation link again.", {
+      retryAfterSeconds: limit.retryAfterSeconds,
+    });
+  }
 
   const parsed = acceptInvitationSchema.safeParse(input);
   // A malformed token gets the same answer as an unknown one.
@@ -325,17 +344,7 @@ export async function acceptInvitationAction(
     return internalFailure("accept_invitation returned no workspace", {});
   }
 
-  // The membership exists now, so the normal lookup gives the trusted workspace id.
-  const joined = await lookupWorkspace(slug);
-  if (joined.status === "ok") {
-    await logActivity(
-      joined.ctx,
-      "member.joined",
-      { type: "workspace_member", id: joined.ctx.memberId },
-      { role: joined.ctx.role, via: "invitation" },
-    );
-    revalidatePath(routes.workspace(slug).team());
-  }
+  revalidatePath(routes.workspace(slug).team());
   revalidatePath(routes.workspaces());
 
   return ok({ slug });

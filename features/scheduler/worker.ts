@@ -226,8 +226,8 @@ const STUCK_PROCESSING_MESSAGE =
 /**
  * The ONLY place "post published" and "post failed" leave the publisher.
  *
- * AUTOMATION HOOK: wire `enqueueAutomationEvent(event)` from `lib/automations/events.ts` here
- * (triggers "post published" / "post failed"). It is called once per variant outcome, after
+ * AUTOMATION HOOK: `enqueueAutomationEvent(event)` from `lib/automations/events.ts` is called
+ * here (triggers "post published" / "post failed"). This runs once per variant outcome, after
  * the job row, the attempt row, the audit entry and the notifications were written. It must
  * not throw into the publisher: keep the try/catch.
  */

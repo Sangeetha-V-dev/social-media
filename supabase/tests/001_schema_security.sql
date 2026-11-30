@@ -220,7 +220,8 @@ select is(
   (select coalesce(string_agg(p.proname, ', ' order by p.proname), '')
    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
    where n.nspname = 'private' and has_function_privilege('authenticated', p.oid, 'execute')),
-  'actions_send_externally, ai_reply_suggestions_guard, has_workspace_role, posts_guard_status, '
+  'actions_send_externally, ai_reply_suggestions_guard, assert_automation_slot, assert_member_seat, '
+    || 'audit_user_write, has_workspace_role, media_upload_reserved, plan_limit, posts_guard_status, '
     || 'realtime_topic_allowed, try_uuid, user_can_edit_post, user_workspace_ids, user_workspace_ids_with_role',
   'authenticated can execute only the policy helpers in private'
 );
@@ -234,7 +235,7 @@ select is(
        'get_workspace_members', 'create_post_with_variants', 'schedule_post', 'reschedule_post',
        'cancel_scheduled_post', 'retry_post_variant', 'resolve_variant_verification',
        'dashboard_summary', 'analytics_timeseries', 'enable_workflow_auto_send',
-       'disable_workflow_auto_send', 'get_job_health')
+       'disable_workflow_auto_send', 'get_job_health', 'approve_post', 'reject_post')
      and not has_function_privilege('authenticated', p.oid, 'execute')),
   '',
   'user RPCs are executable by authenticated'

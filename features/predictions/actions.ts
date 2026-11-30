@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { isPlatformId } from "@/config/platforms";
 import { logActivity } from "@/lib/audit/log";
+import { can } from "@/lib/dal/permissions";
 import { getSession } from "@/lib/dal/session";
 import { authorizeAction } from "@/lib/dal/workspace";
 import { logger } from "@/lib/logger";
@@ -26,7 +27,8 @@ import { storePredictionResult } from "./worker";
  * Without an active model the answer is `{ status: "insufficient_data" }` with the two post
  * counts and no other number: nothing is estimated from another account or made up.
  * A successful estimate is stored in `prediction_results` so its real result can be
- * compared later.
+ * compared later, but only for a role that can write posts (`posts.create`). A viewer gets
+ * the same estimate and no row: a role that can only read does not add data to the workspace.
  */
 export async function predictDraftAction(
   workspaceSlug: string,
@@ -49,8 +51,9 @@ export async function predictDraftAction(
   const ctx = auth.ctx;
   const { workspace, user, supabase } = ctx;
 
-  // Each call stores a row, so it shares the per-user limit of the other AI features.
-  const limit = await rateLimit("aiGeneration", user.id);
+  // Its own counter: estimates are cheap reads of the model and do not use up the allowance
+  // of the AI writing features.
+  const limit = await rateLimit("predictDraft", user.id);
   if (!limit.allowed) {
     return fail("RATE_LIMITED", "Too many estimates in a short time. Try again in a moment.", {
       retryAfterSeconds: limit.retryAfterSeconds,
@@ -129,21 +132,26 @@ export async function predictDraftAction(
   }
 
   const { result, dto } = predictWithModel(model.model, features);
-  const id = await storePredictionResult({
-    workspaceId: workspace.id,
-    socialAccountId: account.data.id,
-    modelId: model.model.row.id,
-    postId,
-    postVariantId,
-    prediction: result,
-  });
+  const mayStore = can(ctx.role, "posts.create");
+  const id = mayStore
+    ? await storePredictionResult({
+        workspaceId: workspace.id,
+        socialAccountId: account.data.id,
+        modelId: model.model.row.id,
+        postId,
+        postVariantId,
+        prediction: result,
+      })
+    : null;
 
-  await logActivity(
-    ctx,
-    "prediction.created",
-    { type: "prediction_result", id },
-    { social_account_id: account.data.id, model_id: model.model.row.id, stored: id !== null },
-  );
+  if (mayStore) {
+    await logActivity(
+      ctx,
+      "prediction.created",
+      { type: "prediction_result", id },
+      { social_account_id: account.data.id, model_id: model.model.row.id, stored: id !== null },
+    );
+  }
 
   return ok({ status: "ready", prediction: { ...dto, id } });
 }
