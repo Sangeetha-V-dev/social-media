@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 
+import { SkipLink } from "@/components/layout/skip-link";
 import { ToastProvider } from "@/components/ui/toast";
 import { siteConfig } from "@/config/site";
 import { THEME_INIT_SCRIPT } from "@/lib/utils/theme";
@@ -47,12 +48,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="flex min-h-full flex-col bg-bg font-sans text-text">
-        <a
-          href="#main-content"
-          className="sr-only rounded-control bg-primary px-3 py-2 text-primary-fg focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50"
-        >
-          Skip to content
-        </a>
+        <SkipLink />
         <ToastProvider>{children}</ToastProvider>
       </body>
     </html>

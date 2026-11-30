@@ -58,7 +58,7 @@ function settingsSlugOf(pathname: string | null): string | null {
 
 function NavLinks({ items, pathname }: { items: readonly SettingsNavItem[]; pathname: string | null }) {
   return (
-    <ul className="flex gap-1 overflow-x-auto md:flex-col">
+    <ul className="relative flex gap-1 overflow-x-auto md:flex-col">
       {items.map((item) => {
         const current = pathname !== null && (pathname === item.href || pathname.startsWith(`${item.href}/`));
         return (

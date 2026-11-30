@@ -68,7 +68,7 @@ export function ConversationList({
       aria-label="Conversations"
       className={cn("flex min-h-0 flex-col overflow-hidden rounded-card border border-border bg-surface", className)}
     >
-      <nav aria-label="Conversation status" className="flex gap-1 overflow-x-auto border-b border-border p-2">
+      <nav aria-label="Conversation status" className="relative flex gap-1 overflow-x-auto border-b border-border p-2">
         {CONVERSATION_STATUSES.map((option) => (
           <Link
             key={option}

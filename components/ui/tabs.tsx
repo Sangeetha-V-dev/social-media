@@ -95,7 +95,7 @@ export function TabList({ "aria-label": ariaLabel, className, children }: TabLis
       aria-label={ariaLabel}
       aria-orientation="horizontal"
       onKeyDown={handleKeyDown}
-      className={cn("flex gap-1 overflow-x-auto border-b border-border", className)}
+      className={cn("relative flex gap-1 overflow-x-auto border-b border-border", className)}
     >
       {children}
     </div>

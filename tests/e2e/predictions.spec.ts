@@ -28,7 +28,8 @@ async function openAs(browser: Browser, baseURL: string | undefined, email: stri
 test("without enough history the page says “Not enough data yet” and shows no numbers", async ({ browser, baseURL }) => {
   const { context, page } = await openAs(browser, baseURL, VIEWER, PREDICTIONS);
   try {
-    const main = page.locator("#main-content");
+    // The page signed in from stays in the document, hidden; use the visible main area.
+    const main = page.locator("#main-content").filter({ visible: true });
     await expect(main.getByRole("heading", { level: 1 })).toHaveText("Predictions");
 
     // Model quality: the sentence, and not a single measured figure.
@@ -66,7 +67,8 @@ test("another account can be chosen with the keyboard and is just as honest", as
     await picker.getByRole("button", { name: "Show" }).press("Enter");
     await page.waitForURL((url) => url.searchParams.get("account") === LINKEDIN_ACCOUNT);
 
-    const main = page.locator("#main-content");
+    // The page signed in from stays in the document, hidden; use the visible main area.
+    const main = page.locator("#main-content").filter({ visible: true });
     await expect(main.locator("[data-model-quality]")).toContainText("Not enough data yet");
     await expect(main.locator("[data-quality-number]")).toHaveCount(0);
     await expect(main).not.toContainText("%");
@@ -80,7 +82,8 @@ test("an account id from another workspace falls back to an own account", async 
   const foreign = "bbbbbbbb-0000-4000-8000-0000000000b1";
   const { context, page } = await openAs(browser, baseURL, VIEWER, `${PREDICTIONS}?account=${foreign}`);
   try {
-    const main = page.locator("#main-content");
+    // The page signed in from stays in the document, hidden; use the visible main area.
+    const main = page.locator("#main-content").filter({ visible: true });
     await expect(main.getByRole("heading", { level: 1 })).toHaveText("Predictions");
     await expect(main).not.toContainText("Globex");
     await expect(main.locator("[data-model-quality]")).toContainText("Not enough data yet");

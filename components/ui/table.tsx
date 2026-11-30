@@ -19,7 +19,8 @@ export function Table({ className, containerClassName, ...props }: TableProps) {
   return (
     <div
       className={cn(
-        "w-full overflow-auto md:rounded-card md:border md:border-border md:bg-surface",
+        // `relative` so absolutely positioned (sr-only) content inside is clipped too.
+        "relative w-full overflow-auto md:rounded-card md:border md:border-border md:bg-surface",
         containerClassName,
       )}
     >

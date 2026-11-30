@@ -21,7 +21,10 @@ export function PostStatusTabs({ workspaceSlug, active, counts, filters }: PostS
   const workspaceRoutes = routes.workspace(workspaceSlug);
 
   return (
-    <nav aria-label="Posts by status" className="overflow-x-auto border-b border-border">
+    // `relative` matters: the visually hidden count labels are absolutely positioned,
+    // and a scroll container only clips absolute children when it is positioned.
+    // Without it they widen the whole page on a phone.
+    <nav aria-label="Posts by status" className="relative overflow-x-auto border-b border-border">
       <ul className="flex gap-1">
         {POST_TABS.map((tab) => {
           const current = tab === active;

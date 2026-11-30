@@ -151,7 +151,8 @@ test.describe("audit log", () => {
       // Page 1: the newest 25 of this run's 30 entries.
       await expect(detailButtons(page)).toHaveCount(AUDIT_PAGE_SIZE);
       await expect(pages(page).getByRole("button", { name: "Previous" })).toBeDisabled();
-      await expect(page.getByText("Olivia Owner").first()).toBeVisible();
+      // In the table, not the actor filter's (hidden) option of the same name.
+      await expect(page.getByRole("table").getByText("Olivia Owner").first()).toBeVisible();
 
       // Details drawer: metadata is text, not markup.
       await detailButtons(page).first().click();

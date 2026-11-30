@@ -171,7 +171,9 @@ test("a post with two variants: a validation error blocks submitting until it is
 
     await page.getByRole("button", { name: "Save draft" }).click();
     await expect(page).toHaveURL(/\/w\/acme\/posts\/[0-9a-f-]{36}\/edit$/);
-    await expect(page.getByText("All changes saved")).toBeVisible();
+    // Next.js keeps the page it navigated away from in the document, hidden,
+    // so match only the visible indicator.
+    await expect(page.getByText("All changes saved").filter({ visible: true })).toBeVisible();
 
     // What was stored: a draft with one variant per account, each with its own text and options.
     const { data: post } = await ownerDb
@@ -211,7 +213,7 @@ test("a post with two variants: a validation error blocks submitting until it is
         { timeout: 20_000 },
       )
       .toBe("Our spring collection is here. Take a look.");
-    await expect(page.getByText("All changes saved")).toBeVisible();
+    await expect(page.getByText("All changes saved").filter({ visible: true })).toBeVisible();
   } finally {
     await context.close();
   }
