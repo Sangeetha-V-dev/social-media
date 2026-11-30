@@ -55,10 +55,11 @@ export const routes = {
       automationNew: () => route(`${base}/automations/new`),
       automation: (workflowId: string) => route(`${base}/automations/${workflowId}`),
       analytics: (query?: Record<string, string | undefined>) => withQuery(`${base}/analytics`, query),
-      predictions: () => route(`${base}/predictions`),
+      predictions: (query?: { account?: string }) => withQuery(`${base}/predictions`, query),
       media: (query?: Record<string, string | undefined>) => withQuery(`${base}/media`, query),
       team: () => route(`${base}/team`),
-      notifications: () => route(`${base}/notifications`),
+      notifications: (query?: Record<string, string | undefined>) =>
+        withQuery(`${base}/notifications`, query),
       settings: {
         profile: () => route(`${base}/settings/profile`),
         workspace: () => route(`${base}/settings/workspace`),

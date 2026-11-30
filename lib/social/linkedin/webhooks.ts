@@ -45,13 +45,21 @@ export function verifyLinkedInWebhook(rawBody: string, headers: Headers): boolea
 
 /**
  * Endpoint validation: LinkedIn sends `GET ?challengeCode=…` and expects, within 3 seconds,
- * `200` with this JSON. Returns null when no client secret is configured.
+ * `200` with this JSON. Returns null when no client secret is configured or the
+ * code is not a plain token.
+ *
+ * The same secret signs deliveries as HMAC over `"hmacsha256=" + body`, so signing
+ * an arbitrary caller-supplied string here would let anyone obtain a valid
+ * delivery signature (`challengeCode=hmacsha256=<body>`). Only plain token
+ * characters are signed, which can never form that prefix.
  */
+const CHALLENGE_CODE_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
 export function buildLinkedInChallengeResponse(
   challengeCode: string,
 ): { challengeCode: string; challengeResponse: string } | null {
   const secret = clientSecrets()[0];
-  if (!secret || challengeCode.length === 0 || challengeCode.length > 256) return null;
+  if (!secret || !CHALLENGE_CODE_PATTERN.test(challengeCode)) return null;
   return { challengeCode, challengeResponse: hmacHex(secret, challengeCode) };
 }
 

@@ -14,7 +14,9 @@ import {
   WorkspaceSwitcher,
   type WorkspaceSwitcherItem,
 } from "@/components/layout/workspace-switcher";
+import { CommandPalette, CommandPaletteTrigger } from "@/components/shared/command-palette";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ReconnectBanner } from "@/features/accounts/components/reconnect-banner";
 import { signOutAction } from "@/features/auth/actions";
 import { NotificationBellLive } from "@/features/notifications/components/notification-bell-live";
 import {
@@ -118,6 +120,7 @@ async function WorkspaceShell({
               />
             }
           >
+            <CommandPaletteTrigger />
             <Suspense fallback={<Skeleton className="size-9" />}>
               <ShellNotifications workspaceSlug={workspace.slug} />
             </Suspense>
@@ -131,6 +134,10 @@ async function WorkspaceShell({
               onThemeChange={saveThemeAction}
             />
           </Header>
+          {/* Accounts that need reconnecting, shown on every workspace page. */}
+          <Suspense fallback={null}>
+            <ReconnectBanner workspaceSlug={workspace.slug} />
+          </Suspense>
           {/* Bottom padding keeps content clear of the tab bar below md. */}
           <main id="main-content" tabIndex={-1} className="flex-1 pb-20 outline-hidden md:pb-0">
             <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8">{children}</div>
@@ -142,6 +149,11 @@ async function WorkspaceShell({
         workspaceSlug={workspace.slug}
         role={role}
         switcher={<WorkspaceSwitcher current={currentWorkspace} workspaces={switcherItems} />}
+      />
+      <CommandPalette
+        workspaceSlug={workspace.slug}
+        role={role}
+        workspaces={switcherItems.map(({ slug, name }) => ({ slug, name }))}
       />
     </NavDrawerProvider>
   );

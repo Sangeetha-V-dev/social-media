@@ -3,6 +3,7 @@ import { Suspense } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SettingsNav, type SettingsNavItem } from "@/features/workspaces/components/settings-nav";
 import { routes } from "@/lib/constants/routes";
+import { lookupWorkspace } from "@/lib/dal/workspace";
 import { workspaceSlugSchema } from "@/lib/validations/common";
 
 /**
@@ -15,18 +16,21 @@ async function SettingsNavigation({ params }: { params: Promise<{ workspaceSlug:
   if (!slug.success) return null;
 
   const settings = routes.workspace(slug.data).settings;
-  // Notifications, Billing, Security and Audit log are added when their pages exist
-  // (docs/DEVELOPMENT_ROADMAP.md, phase 5). A link to a missing page would be a dead end.
+  // SettingsNav adds Notifications, Billing and Security itself, and Audit log
+  // when the role may read it. This only decides which links show; each page
+  // checks membership and permissions again.
   const items: SettingsNavItem[] = [
     { href: settings.profile(), label: "Profile" },
     { href: settings.workspace(), label: "Workspace" },
   ];
+  const lookup = await lookupWorkspace(slug.data);
+  const role = lookup.status === "ok" ? lookup.ctx.role : undefined;
 
   return (
     // `usePathname` suspends while a page with a dynamic segment is prerendered; until it
     // resolves the same links are shown without the current-page mark.
     <Suspense fallback={<SettingsNav items={items} trackActive={false} />}>
-      <SettingsNav items={items} />
+      <SettingsNav items={items} role={role} />
     </Suspense>
   );
 }

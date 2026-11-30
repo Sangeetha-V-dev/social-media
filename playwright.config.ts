@@ -1,15 +1,20 @@
 import { defineConfig, devices } from "@playwright/test";
 
 import { getLocalSupabaseEnv } from "./tests/helpers/local-supabase-env.mjs";
+import { getMockPlatformEnv } from "./tests/helpers/mock-platform/env.mjs";
 
-// End-to-end tests always run against the local Supabase stack, never a hosted project.
-const localEnv = process.env.PLAYWRIGHT_BASE_URL ? {} : getLocalSupabaseEnv();
+// End-to-end tests always run against the local Supabase stack and the mock
+// platform server — never a hosted project or a real social platform.
+const localEnv = process.env.PLAYWRIGHT_BASE_URL
+  ? {}
+  : { ...getLocalSupabaseEnv(), ...getMockPlatformEnv() };
 
 const port = Number(process.env.PORT ?? 3000);
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://localhost:${port}`;
 
 export default defineConfig({
   testDir: "./tests/e2e",
+  globalSetup: "./tests/helpers/mock-platform/global-setup.ts",
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 2 : 0,
