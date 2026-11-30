@@ -153,8 +153,9 @@ test.describe("AI reply suggestions", () => {
     try {
       const queue = page.getByRole("region", { name: "AI replies waiting for approval" });
       await expect(queue).toBeVisible();
-      const item = queue.getByRole("listitem").filter({ hasText: `We open at nine on Sunday. ${tag}` });
-      await expect(item).toContainText(queued.body);
+      // Found by the comment it answers: the draft's own text is edited below.
+      const item = queue.getByRole("listitem").filter({ hasText: queued.body });
+      await expect(item).toContainText(`We open at nine on Sunday. ${tag}`);
       await expect(item.getByText("Pending approval")).toBeVisible();
       await expect(item.getByRole("button", { name: "Approve and send" })).toBeEnabled();
 

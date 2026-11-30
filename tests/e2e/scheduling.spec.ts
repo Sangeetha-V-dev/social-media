@@ -124,7 +124,7 @@ async function pickNextMonthWithKeyboard(dialog: ReturnType<Page["getByRole"]>, 
   await expect(selected).toHaveCount(1);
   const date = await selected.getAttribute("data-date");
   if (!date) throw new Error("The picker did not report the selected day.");
-  await dialog.getByLabel("Time").fill(time);
+  await dialog.getByLabel("Time", { exact: true }).fill(time);
   return date;
 }
 
@@ -208,7 +208,7 @@ test("an editor schedules an approved post from the composer, sees it on the cal
     await page.keyboard.press("Enter");
     const moved = await moveGrid.locator('[role="gridcell"][aria-selected="true"]').getAttribute("data-date");
     expect(moved).not.toBe(date);
-    await moveDialog.getByLabel("Time").fill("14:15");
+    await moveDialog.getByLabel("Time", { exact: true }).fill("14:15");
     await moveDialog.getByRole("button", { name: "Move post" }).click();
     await expect(page.getByText("Post moved")).toBeVisible();
 
@@ -244,7 +244,7 @@ test("a scheduling time in the past is refused with a reason and nothing is sche
     const dialog = page.getByRole("dialog", { name: "Schedule post" });
     // Today at 00:00 has passed (or is less than two minutes away).
     await dialog.getByRole("grid").locator('[role="gridcell"][aria-current="date"]').click();
-    await dialog.getByLabel("Time").fill("00:00");
+    await dialog.getByLabel("Time", { exact: true }).fill("00:00");
     await dialog.getByRole("button", { name: "Schedule post" }).click();
     await expect(dialog.getByText(/already passed|at least 2 minutes/)).toBeVisible();
     await expect(dialog).toBeVisible();
