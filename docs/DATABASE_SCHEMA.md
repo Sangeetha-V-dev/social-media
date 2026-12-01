@@ -1241,3 +1241,15 @@ The suite is in `supabase/tests/` and runs with `npm run test:db` (`supabase tes
 | `110_followups_posts_analytics.sql` | Migration 17, part 2: `analytics_top_posts`, `update_post_with_variants` (who may call it, version check, variants and media, atomicity, status rules), `reject_post` and the rejection columns |
 
 pgTAP runs in one session, so "two workers at the same time" is covered there as two claims in a row. Real parallel calls are the job of the integration tests in `tests/integration/` (see `TESTING_STRATEGY.md`).
+
+## Addendum: migration 18, security hardening (2026-12-01)
+
+`20261130100200_security_hardening.sql` (expand-only). The reasons are in `SECURITY_ARCHITECTURE.md` section 19.
+
+- **Column:** `automation_runs.available_at timestamptz` (nullable). `claim_automation_runs` skips a run until that time.
+- **Grants removed from `authenticated`:** `update (status, size_bytes, mime_type, kind)` on `media_assets`; `delete` on `social_accounts` (policy `social_accounts_delete_admins` dropped).
+- **Storage:** policy `media_insert_writers` also requires `private.media_upload_reserved(name)`.
+- **Functions for signed-in users:** `approve_post(p_post_id uuid, p_expected_updated_at timestamptz default null) returns void` (new); `reject_post(p_post_id uuid, p_reason text, p_expected_updated_at timestamptz default null) returns void` (the two-argument form is dropped); `schedule_post`, `reschedule_post`, `cancel_scheduled_post` and `accept_invitation` replaced with the same signatures.
+- **Functions for the service role only:** `defer_automation_run(p_run_id uuid, p_until timestamptz) returns void`; `release_rate_limit(p_key text, p_window_seconds integer) returns integer`.
+- **Triggers:** `post_variants_touch_post`, `post_media_touch_post`, `automation_workflows_guard`, `automation_workflows_audit_delete`, `workspace_invitations_guard`; `private.posts_guard_status()` replaced so `approved` cannot be set by a table update.
+- **Tests:** `supabase/tests/120_security_hardening.sql` (232 tests). The pgTAP suite is 1,796 tests in 14 files; there are 18 migrations.

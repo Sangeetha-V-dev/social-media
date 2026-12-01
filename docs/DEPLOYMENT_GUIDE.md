@@ -8,7 +8,7 @@
 **Nothing has been deployed.** The application runs and is tested only on a developer machine, against the local Supabase stack and a mock platform server.
 
 - No Vercel project exists for this code. No domain is attached.
-- The hosted Supabase project has **no schema applied**: none of the 17 migrations has been pushed, no Vault secret exists there, and its Auth settings (SMTP, redirect URLs, templates) are not configured.
+- The hosted Supabase project has **no schema applied**: none of the 18 migrations has been pushed, no Vault secret exists there, and its Auth settings (SMTP, redirect URLs, templates) are not configured.
 - `.github/workflows/ci.yml` exists but has never run on GitHub. `e2e.yml` and `db-migrate.yml` were **not created** (`db-migrate.yml` would deploy to the hosted project, which needs approval).
 - No platform developer app, AI provider key, email provider or SMTP provider is configured.
 - Monitoring, alerts and drills (sections 12 and 13.5) are not set up.
@@ -262,7 +262,7 @@ Nothing below has been done. Items marked (approval) need a decision by the prod
 | # | Needed | Notes |
 |---|---|---|
 | 1 | Approval to deploy and to pay for Vercel Pro and Supabase Pro (approval) | Section 1 |
-| 2 | Apply the 17 migrations to the hosted Supabase project | It has no schema today. By hand with `npx supabase link` + `npx supabase db push`, or create `db-migrate.yml` first (approval) |
+| 2 | Apply the 18 migrations to the hosted Supabase project | It has no schema today. By hand with `npx supabase link` + `npx supabase db push`, or create `db-migrate.yml` first (approval) |
 | 3 | Hosted Supabase configuration | All of section 3: keys, URL allow-list, email templates, custom SMTP, Vault secrets `app_base_url` and `cron_secret` |
 | 4 | Vercel project, environment variables, domain | Sections 4, 6 and 10 |
 | 5 | Platform developer apps and credentials: Meta (Facebook, Instagram), LinkedIn, Google (YouTube) | No adapter has been run against a real platform. The differences found against the official documentation, and the items still marked UNVERIFIED, are in `SOCIAL_API_INTEGRATIONS.md`; each must be tested with a real app on staging before customers use it |

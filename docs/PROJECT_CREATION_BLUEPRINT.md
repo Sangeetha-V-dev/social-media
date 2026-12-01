@@ -140,7 +140,7 @@ Complete tree, responsibilities and import rules: `PROJECT_FOLDER_STRUCTURE.md`.
 - Insight: `analytics_snapshots` (daily rows) → `prediction_models` → `prediction_results`.
 - Governance: `workspace_members`, `activity_logs` (append-only), `notifications`, `subscription_plans`, `usage_counters`.
 - RLS on every table. Four server-only tables have no policies at all.
-- Critical state changes go through database functions; schema changes go through versioned migrations. As built: 17 migrations in `supabase/migrations/` (15 were planned; a retention-cleanup migration and `20261130100100_followups.sql` were added), creating 29 tables in `public` and `private.job_heartbeats`. They are applied only to the local stack; the hosted project has no schema.
+- Critical state changes go through database functions; schema changes go through versioned migrations. As built: 18 migrations in `supabase/migrations/` (15 were planned; a retention-cleanup migration, `20261130100100_followups.sql` and `20261130100200_security_hardening.sql` were added), creating 29 tables in `public` and `private.job_heartbeats`. They are applied only to the local stack; the hosted project has no schema.
 
 Detail: `DATABASE_SCHEMA.md`.
 

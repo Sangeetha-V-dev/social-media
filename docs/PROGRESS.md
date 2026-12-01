@@ -6,7 +6,18 @@ Legend: `[x]` done and verified · `[~]` written, not fully verified · `[ ]` no
 
 State on 2026-11-30: **built, not deployed.** Everything runs against the local Supabase stack, a mock platform server (`tests/helpers/mock-platform/`) and a fake AI provider. No real social platform, no real AI provider and no hosted environment has been used. The hosted Supabase project has no schema.
 
-Last recorded full verification (2026-11-30, before the documentation pass): 1,725 unit tests, 1,204 pgTAP tests, 57 end-to-end tests on desktop and 57 at phone size, lint, typecheck and production build all passed. The documentation pass on 2026-11-30 changed documents only and ran no suite; the counts above were not re-measured and may predate the last test files (for example the pgTAP files for the follow-ups migration). Run `npm run check`, `npm run test:db`, `npm run test:integration` and `npm run test:e2e -- --workers=1` to confirm.
+Last full verification (2026-12-01, on the final code and a freshly reset local database):
+
+| Suite | Result |
+|---|---|
+| Unit and component tests (`npm run test`) | 3,517 pass in 150 files |
+| Database tests, pgTAP (`npm run test:db`) | 1,796 pass in 14 files |
+| Integration tests (`npm run test:integration`) | 136 pass in 11 files |
+| End-to-end, desktop Chromium (`npm run test:e2e`) | 134 pass in 18 spec files |
+| End-to-end, phone size (Pixel 7 profile) | 134 pass in 18 spec files |
+| Lint, typecheck, production build | clean |
+
+The end-to-end suites were run one worker at a time, in groups of spec files, because of the memory available on the development machine. Two tests needed a second run to pass under load (a calendar keyboard step and "publish now"); both were then made robust (key press on the element, longer time limit) and passed in the final run. Database migration 18 (`20261130100200_security_hardening.sql`) was added after the documentation pass: see the addendum at the end of `SECURITY_ARCHITECTURE.md` and `DATABASE_SCHEMA.md`.
 
 The acceptance criteria of each phase are marked one by one in `DEVELOPMENT_ROADMAP.md`.
 
@@ -39,7 +50,7 @@ The acceptance criteria of each phase are marked one by one in `DEVELOPMENT_ROAD
 
 ## Phase 3 — Database and security foundation
 
-- [x] All 17 migrations: 29 tables in `public` plus `private.job_heartbeats`, RLS, RPCs, storage, realtime, cron (pgTAP files `000` to `110`)
+- [x] All 18 migrations: 29 tables in `public` plus `private.job_heartbeats`, RLS, RPCs, storage, realtime, cron (pgTAP files `000` to `120`)
 - [x] Audit log, notifications, rate limit, usage counters: helpers wired into the actions (unit tests assert the calls)
 - [x] Encryption module, cron auth, job heartbeats, shared cron route helper `lib/cron/run-job.ts` (unit tests)
 - [~] Realtime notifications bell — unit test with mocked Realtime and pgTAP channel authorization; no end-to-end test of a live notification

@@ -383,3 +383,37 @@ What is checked automatically today: the pgTAP file `001_schema_security.sql` ha
 | Vercel sensitive environment variables | https://vercel.com/docs/environment-variables/sensitive-environment-variables |
 | Meta webhooks | https://developers.facebook.com/docs/graph-api/webhooks/getting-started |
 | Telegram `setWebhook` | https://core.telegram.org/bots/api |
+
+## 19. Addendum: security hardening after review (migration 18, 2026-12-01)
+
+A security review of the finished code found no critical or high-severity flaw, and one class of medium-severity problem: some controls existed only in Server Actions, while table and function grants let a signed-in member perform the same write directly through the database API. Migration `20261130100200_security_hardening.sql` moves those controls into the database. Each refused direct write has a pgTAP test in `supabase/tests/120_security_hardening.sql`.
+
+| Area | What is enforced in the database now |
+|---|---|
+| Media uploads | Members can no longer update `status`, `size_bytes`, `mime_type` or `kind` on `media_assets`; the server finalises an upload after reading the stored object. A Storage object is accepted only for a matching `media_assets` row in `uploading` created by the caller. |
+| Scheduling | `schedule_post` refuses a post that is not `approved` when the workspace requires approval, refuses contributors and viewers, and checks and increments the plan counter under a row lock. It writes its own audit entry, as do `reschedule_post` and `cancel_scheduled_post`. |
+| Post approval | `approved` can only be set through `approve_post`, which is audited and refuses a stale version. `reject_post` takes the same version check. A change to a post's variants or media moves `posts.updated_at`, so the version check covers them. |
+| Automations | A trigger audits create, change, status change and delete, enforces the plan limit when a workflow becomes active, and switches auto-send off whenever the trigger, conditions or actions change. |
+| Invitations | A trigger audits them, enforces the member-seat limit, caps expiry at 8 days and refuses reopening or re-tokening an accepted, revoked or expired invitation. `accept_invitation` also checks for a free seat. |
+| Connected accounts | Members can no longer hard-delete a `social_accounts` row. Disconnect keeps the row and is done by the server. |
+
+Audit entries written by the database carry no IP address or user agent.
+
+Application-level changes from the same review:
+
+- Changing a password in Settings requires the current password, verified on a separate client that stores no session.
+- Rate limits: 14 rules in `config/limits.ts` (was 6). New ones cover invitations per user, accepting an invitation, creating a workspace, changing a password, account selection, comment and conversation triage, automation writes and draft predictions.
+- `predictDraftAction` stores a result only for roles that may create posts; a viewer gets the estimate without a stored row.
+- Webhook routes refuse an oversized `Content-Length` before reading the body.
+- A Meta data-deletion request matches an Instagram account by its own id, and a Facebook Page only by the recorded login user id.
+- The LinkedIn webhook challenge only signs plain token codes, so it cannot be used to obtain a delivery signature.
+- `CRON_SECRET_PREVIOUS` must be at least 32 characters, like `CRON_SECRET`.
+- An automation with a sentiment condition waits up to 15 minutes for the comment to be classified before deciding; a failed auto-send returns its slot of the daily cap when it is certain nothing was sent.
+
+Still open after the review (accepted for now, not fixed):
+
+- No Content-Security-Policy header, no CAPTCHA widget, no multi-factor authentication, no WAF rules.
+- Submitting or withdrawing a post, a publisher moving an approved post back to draft, and changing `workspaces.approval_required` can still be done by a direct write and are then audited only when done through the app.
+- A member can reserve an upload and never complete it; the object is removed after 24 hours by the cleanup job and never counts as usable media.
+- `retry_post_variant` and `resolve_variant_verification` are audited by the Server Action only.
+- The review did not read every file. Not reviewed: the inbox, comments, analytics, predictions and maintenance workers, the per-platform adapters beyond signature checks, and the AI provider code.
