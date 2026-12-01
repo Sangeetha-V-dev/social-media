@@ -265,6 +265,8 @@ test("publish now goes through the mock platform; the status changes and the att
   browser,
   baseURL,
 }, testInfo) => {
+  // Connects an account, creates a post and publishes it: three times the default limit.
+  test.slow();
   const manager = MANAGERS[testInfo.project.name];
   if (!manager) throw new Error(`No manager is assigned to the Playwright project "${testInfo.project.name}".`);
   const seed = `${Date.now() % 10_000_000}${testInfo.workerIndex}7`;

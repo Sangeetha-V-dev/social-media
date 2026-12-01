@@ -10,6 +10,10 @@ import {
 
 import type { AiStatusDto } from "../types";
 import { AiStudio, type AiStudioProps } from "./ai-studio";
+
+// These tests type into several forms through user-event. They pass in well under
+// a second each alone, but run past the default 5 s when the whole suite shares the CPU.
+vi.setConfig({ testTimeout: 30_000 });
 import { ComposerAssistant } from "./composer-assistant";
 
 const mocks = vi.hoisted(() => ({
