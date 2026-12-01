@@ -126,6 +126,20 @@
     line-height: 1.25rem;
   }
 
+  /* Browsers give <fieldset> min-inline-size: min-content, so long content inside one
+     widens the whole page on a phone. Let it shrink like any other block. */
+  fieldset {
+    min-width: 0;
+  }
+
+  /* A grid item's default min-width is its content width, so one long unbroken
+     value (an account name, a URL) widens the whole grid past a phone screen.
+     Letting grid children shrink makes `truncate` and wrapping work inside them.
+     Being in the base layer, any explicit min-w-* utility still wins. */
+  .grid > * {
+    min-width: 0;
+  }
+
   dialog::backdrop {
     background-color: oklch(0 0 0 / 0.5);
   }

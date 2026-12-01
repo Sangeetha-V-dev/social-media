@@ -80,7 +80,10 @@ async function createApprovedPost(editorDb: Db, title: string, accountId: string
     p_payload: { title, content: text, variants: [{ social_account_id: accountId }] },
   });
   if (error || typeof data !== "string") throw new Error(`Could not create a draft: ${error?.message ?? "no id"}`);
-  const approved = await editorDb.from("posts").update({ status: "approved" }).eq("id", data).eq("workspace_id", ACME_ID).select("id").single();
+  // Approval goes through the audited function: a direct status update to "approved" is refused.
+  const submitted = await editorDb.from("posts").update({ status: "pending_approval" }).eq("id", data).eq("workspace_id", ACME_ID).select("id").single();
+  if (submitted.error) throw new Error(`Could not submit the draft: ${submitted.error.message}`);
+  const approved = await editorDb.rpc("approve_post", { p_post_id: data });
   if (approved.error) throw new Error(`Could not approve the draft: ${approved.error.message}`);
   return data;
 }
@@ -195,8 +198,11 @@ test("an editor schedules an approved post from the composer, sees it on the cal
     await expect(drawer).toBeHidden();
 
     // Reschedule without a pointer: the chip menu, then the picker, all with the keyboard.
-    await page.getByRole("button", { name: `Actions for ${title}` }).focus();
-    await page.keyboard.press("Enter");
+    // Press the key on the button itself: a page-level key press can race the focus change.
+    const actionsButton = page.getByRole("button", { name: `Actions for ${title}` });
+    await actionsButton.focus();
+    await expect(actionsButton).toBeFocused();
+    await actionsButton.press("Enter");
     const reschedule = page.getByRole("menuitem", { name: "Reschedule" });
     await expect(reschedule).toBeVisible();
     await reschedule.focus();

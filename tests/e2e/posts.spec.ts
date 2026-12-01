@@ -169,6 +169,28 @@ test("a post with two variants: a validation error blocks submitting until it is
     await expect(page.getByRole("article", { name: /Preview for LinkedIn/ })).toContainText("Spring is here. Read what is new.");
     await expect(page.getByRole("article", { name: /Preview for Facebook/ })).toContainText("Our spring collection is here.");
 
+    // The composer must fit the screen: content wider than a phone makes the browser zoom
+    // the layout out, and the sticky footer can then no longer be tapped reliably.
+    const width = await page.evaluate(() => {
+      const limit = screen.width + 1;
+      const offenders = Array.from(document.querySelectorAll<HTMLElement>("body *"))
+        .filter((element) => {
+          const rect = element.getBoundingClientRect();
+          if (rect.width === 0 || rect.right <= limit) return false;
+          const style = getComputedStyle(element);
+          if (style.position === "fixed") return false; // follows the viewport, not a cause
+          const parent = element.parentElement?.getBoundingClientRect();
+          return !parent || parent.right <= limit;
+        })
+        .slice(0, 6)
+        .map((element) => {
+          const rect = element.getBoundingClientRect();
+          const classes = (element.getAttribute("class") ?? "").slice(0, 100);
+          return `<${element.tagName.toLowerCase()} class="${classes}"> width=${Math.round(rect.width)}`;
+        });
+      return { fits: window.innerWidth <= limit, offenders };
+    });
+    expect(width.fits, `Wider than the screen:\n${width.offenders.join("\n")}`).toBe(true);
     await page.getByRole("button", { name: "Save draft" }).click();
     await expect(page).toHaveURL(/\/w\/acme\/posts\/[0-9a-f-]{36}\/edit$/);
     // Next.js keeps the page it navigated away from in the document, hidden,
