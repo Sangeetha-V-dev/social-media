@@ -47,7 +47,10 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         {/* eslint-disable-next-line react/no-danger */}
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
-      <body className="flex min-h-full flex-col bg-bg font-sans text-text">
+      {/* Browser extensions add attributes to <body> before React loads (for example
+          ColorZilla's cz-shortcut-listen). That is not an application error, so the
+          attribute check is silenced on this element only; its children are still checked. */}
+      <body className="flex min-h-full flex-col bg-bg font-sans text-text" suppressHydrationWarning>
         <SkipLink />
         <ToastProvider>{children}</ToastProvider>
       </body>
