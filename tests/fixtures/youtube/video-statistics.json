@@ -1,0 +1,21 @@
+{
+  "kind": "youtube#videoListResponse",
+  "items": [
+    {
+      "id": "fakeVid0001",
+      "statistics": {
+        "viewCount": "1500",
+        "likeCount": "75",
+        "favoriteCount": "0",
+        "commentCount": "9"
+      }
+    },
+    {
+      "id": "fakeVid0002",
+      "statistics": {
+        "viewCount": "20",
+        "favoriteCount": "0"
+      }
+    }
+  ]
+}

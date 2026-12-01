@@ -1,0 +1,46 @@
+{
+  "data": [
+    {
+      "name": "page_media_view",
+      "period": "day",
+      "values": [
+        {
+          "value": 120,
+          "end_time": "2026-11-28T08:00:00+0000"
+        },
+        {
+          "value": 150,
+          "end_time": "2026-11-29T08:00:00+0000"
+        }
+      ]
+    },
+    {
+      "name": "page_total_media_view_unique",
+      "period": "day",
+      "values": [
+        {
+          "value": 80,
+          "end_time": "2026-11-28T08:00:00+0000"
+        },
+        {
+          "value": 95,
+          "end_time": "2026-11-29T08:00:00+0000"
+        }
+      ]
+    },
+    {
+      "name": "page_follows",
+      "period": "day",
+      "values": [
+        {
+          "value": 1000,
+          "end_time": "2026-11-28T08:00:00+0000"
+        },
+        {
+          "value": 1004,
+          "end_time": "2026-11-29T08:00:00+0000"
+        }
+      ]
+    }
+  ]
+}

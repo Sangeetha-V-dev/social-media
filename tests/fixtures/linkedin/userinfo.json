@@ -1,0 +1,11 @@
+{
+  "sub": "fakeMember01",
+  "name": "Test Member",
+  "given_name": "Test",
+  "family_name": "Member",
+  "picture": "https://cdn.example.test/fake-li-1.jpg",
+  "locale": {
+    "country": "US",
+    "language": "en"
+  }
+}

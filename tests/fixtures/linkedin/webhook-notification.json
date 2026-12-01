@@ -1,0 +1,37 @@
+{
+  "type": "ORGANIZATION_SOCIAL_ACTION_NOTIFICATIONS",
+  "notifications": [
+    {
+      "notificationId": 5000001,
+      "organizationalEntity": "urn:li:organization:1000001",
+      "action": "COMMENT",
+      "sourcePost": "urn:li:share:7000000000000000001",
+      "generatedActivity": "urn:li:comment:(urn:li:activity:7000000000000000002,7100000000000000009)",
+      "decoratedGeneratedActivity": {
+        "comment": {
+          "entity": "urn:li:comment:(urn:li:activity:7000000000000000002,7100000000000000009)",
+          "owner": "urn:li:person:fakeMember02",
+          "object": "urn:li:activity:7000000000000000002",
+          "text": "Great news"
+        }
+      },
+      "lastModifiedAt": 1795953600000,
+      "subscriber": "urn:li:person:fakeMember01"
+    },
+    {
+      "notificationId": 5000002,
+      "organizationalEntity": "urn:li:organization:1000001",
+      "action": "LIKE",
+      "sourcePost": "urn:li:share:7000000000000000001",
+      "lastModifiedAt": 1795953700000
+    },
+    {
+      "notificationId": 5000003,
+      "organizationalEntity": "urn:li:organization:1000001",
+      "action": "COMMENT_DELETE",
+      "sourcePost": "urn:li:share:7000000000000000001",
+      "generatedActivity": "urn:li:comment:(urn:li:activity:7000000000000000002,7100000000000000008)",
+      "lastModifiedAt": 1795953800000
+    }
+  ]
+}

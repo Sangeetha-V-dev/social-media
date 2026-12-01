@@ -1,0 +1,13 @@
+{
+  "kind": "youtube#video",
+  "etag": "fake-etag",
+  "id": "fakeVid0001",
+  "snippet": {
+    "title": "A test video",
+    "channelId": "UCfake0000000000000000001"
+  },
+  "status": {
+    "uploadStatus": "uploaded",
+    "privacyStatus": "public"
+  }
+}

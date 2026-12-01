@@ -1,0 +1,54 @@
+{
+  "data": [
+    {
+      "name": "reach",
+      "period": "day",
+      "total_value": {
+        "value": 420
+      },
+      "id": "17840000000000001/insights/reach/day"
+    },
+    {
+      "name": "views",
+      "period": "day",
+      "total_value": {
+        "value": 900
+      }
+    },
+    {
+      "name": "likes",
+      "period": "day",
+      "total_value": {
+        "value": 35
+      }
+    },
+    {
+      "name": "comments",
+      "period": "day",
+      "total_value": {
+        "value": 4
+      }
+    },
+    {
+      "name": "saves",
+      "period": "day",
+      "total_value": {
+        "value": 6
+      }
+    },
+    {
+      "name": "shares",
+      "period": "day",
+      "total_value": {
+        "value": 2
+      }
+    },
+    {
+      "name": "accounts_engaged",
+      "period": "day",
+      "total_value": {
+        "value": 40
+      }
+    }
+  ]
+}

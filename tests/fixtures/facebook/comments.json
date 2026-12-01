@@ -1,0 +1,38 @@
+{
+  "data": [
+    {
+      "id": "100000000000001_200000000000001_500000000000001",
+      "message": "Lovely! Do you deliver?",
+      "created_time": "2026-11-29T12:10:00+0000",
+      "from": {
+        "id": "600000000000001",
+        "name": "Test Person One"
+      },
+      "is_hidden": false
+    },
+    {
+      "id": "100000000000001_200000000000001_500000000000002",
+      "message": "Yes, we do.",
+      "created_time": "2026-11-29T12:20:00+0000",
+      "from": {
+        "id": "100000000000001",
+        "name": "Fake Bakery (test page)"
+      },
+      "parent": {
+        "id": "100000000000001_200000000000001_500000000000001"
+      },
+      "is_hidden": false
+    },
+    {
+      "id": "100000000000001_200000000000001_500000000000003",
+      "can_comment": true
+    }
+  ],
+  "paging": {
+    "cursors": {
+      "before": "FAKE_BEFORE",
+      "after": "FAKE_AFTER"
+    },
+    "next": "https://graph.facebook.com/v27.0/next-page"
+  }
+}

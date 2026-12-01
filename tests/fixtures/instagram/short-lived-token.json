@@ -1,0 +1,9 @@
+{
+  "data": [
+    {
+      "access_token": "FAKE-IG-SHORT-TOKEN-0001",
+      "user_id": 17840000000000000,
+      "permissions": "instagram_business_basic,instagram_business_content_publish,instagram_business_manage_comments"
+    }
+  ]
+}

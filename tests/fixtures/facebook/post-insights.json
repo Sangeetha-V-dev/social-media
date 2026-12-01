@@ -1,0 +1,44 @@
+{
+  "data": [
+    {
+      "name": "post_media_view",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 340
+        }
+      ]
+    },
+    {
+      "name": "post_total_media_view_unique",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 210
+        }
+      ]
+    },
+    {
+      "name": "post_clicks",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": 12
+        }
+      ]
+    },
+    {
+      "name": "post_reactions_by_type_total",
+      "period": "lifetime",
+      "values": [
+        {
+          "value": {
+            "like": 20,
+            "love": 3,
+            "wow": 1
+          }
+        }
+      ]
+    }
+  ]
+}

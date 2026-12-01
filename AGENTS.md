@@ -1,3 +1,7 @@
+# Agent instructions
+
+The rules for working in this repository are in [`CLAUDE.md`](CLAUDE.md). Read it first; it is the single source of rules.
+
 <!-- BEGIN:nextjs-agent-rules -->
 
 ## This is NOT the Next.js you know

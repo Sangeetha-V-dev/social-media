@@ -3,6 +3,18 @@
 > Part of the SocialFlow AI blueprint. Read `PROJECT_CREATION_BLUEPRINT.md` first.
 > Limits and prices were read from official pages on 2026-11-28 and can change. Check the linked pages before you commit to a plan.
 
+## 0. Current state (2026-11-30)
+
+**Nothing has been deployed.** The application runs and is tested only on a developer machine, against the local Supabase stack and a mock platform server.
+
+- No Vercel project exists for this code. No domain is attached.
+- The hosted Supabase project has **no schema applied**: none of the 18 migrations has been pushed, no Vault secret exists there, and its Auth settings (SMTP, redirect URLs, templates) are not configured.
+- `.github/workflows/ci.yml` exists but has never run on GitHub. `e2e.yml` and `db-migrate.yml` were **not created** (`db-migrate.yml` would deploy to the hosted project, which needs approval).
+- No platform developer app, AI provider key, email provider or SMTP provider is configured.
+- Monitoring, alerts and drills (sections 12 and 13.5) are not set up.
+
+Section 2 describes local development as built. Sections 3 to 14 remain the **plan** for staging and production; section 9.1 lists what a first deployment still needs.
+
 ## 1. Environments
 
 | Environment | Next.js | Supabase | Git | Purpose |
@@ -21,7 +33,9 @@
 
 ## 2. Local development setup
 
-Prerequisites: Node.js 20.9 or later (current LTS recommended), npm, Git, Docker Desktop (needed by the Supabase CLI).
+This section describes what is built and used today.
+
+Prerequisites: Node.js 24 (the version CI uses; Next.js 16 needs 20.9 or later), npm, Git, Docker Desktop (needed by the Supabase CLI).
 
 ```bash
 # 1. Get the code and install
@@ -36,30 +50,33 @@ npx supabase start
 #    Studio  http://127.0.0.1:54323
 #    Mail    http://127.0.0.1:54324   (catches all auth emails)
 
-# 3. Apply migrations and seed data
-npx supabase db reset
+# 3. Apply all migrations and the seed data
+npm run db:reset
 
-# 4. Environment file
-cp .env.example .env.local
-#    Fill NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and SUPABASE_SECRET_KEY
-#    from the output of `npx supabase status`.
-#    Generate local secrets:
-#      node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+# 4. Generate the environment file from the running stack
+npm run env:local
 
-# 5. Generate database types and run
-npm run db:types
+# 5. Run
 npm run dev
 ```
 
 Notes:
-- Email confirmation is off by default in the local stack; turn it on in `supabase/config.toml` so local behaviour matches production.
-- Local cron: `pg_cron` runs in the local database, but it cannot reach `localhost:3000` from inside Docker without `host.docker.internal`. For daily work, trigger jobs by hand:
+- `npm run env:local` (`tests/helpers/write-local-env.mjs`) writes `.env.development.local`. It reads the URL, publishable key and secret key from `npx supabase status -o env`, and generates a token-encryption key and a `CRON_SECRET` once (later runs keep them, so stored ciphertext stays readable). It also sets `NEXT_PUBLIC_APP_URL=http://localhost:3000` and `ENABLED_PLATFORMS=facebook,instagram,linkedin,youtube`. Values are not printed. The file is loaded by `next dev` and takes priority over `.env.local`.
+- The app starts with that file alone. `.env.local` (copied from `.env.example`) is only needed for optional values: platform app credentials, an AI key, an email provider.
+- `npm run db:types` is needed only after a schema change; the generated `types/database.types.ts` is committed.
+- The Supabase CLI configuration is `supabase/config.jsonc`. Email confirmation is **on** there, as in production: a new account must be confirmed from the local mail catcher. The minimum password length is 10.
+- `supabase/config.jsonc` raises two Auth rate limits for the local stack only (`sign_in_sign_ups` and `token_verifications`, to 1,000 per 5 minutes) so the end-to-end suite is not throttled. A hosted project keeps Supabase's own limits.
+- Seed data (`supabase/seed.sql`, local only): workspaces `acme` and `globex`, one user per role in each (for example `owner@acme.test`), all with the password written at the top of the seed file. The seeded social accounts have no credentials row, so nothing can be published from them.
+- Local cron: the `pg_cron` jobs exist in the local database, but each one is a no-op until the Vault secrets `app_base_url` and `cron_secret` exist (see `private.invoke_cron_route`). A fresh local stack has neither, so no job calls the app. Trigger a job by hand (use the `CRON_SECRET` value from `.env.development.local`):
   `curl -X POST http://localhost:3000/api/cron/publish -H "Authorization: Bearer $CRON_SECRET"`.
-- Social platforms need a public HTTPS redirect URL. Test OAuth and webhooks on a preview deployment, or through a tunnel to `localhost` registered as a development redirect URI.
+  The route answers `202 {"accepted":true,"runId":"…"}` and does the work afterwards.
+- Without `AI_API_KEY` and `AI_MODEL_DEFAULT`, the AI features are disabled and say that AI is not configured. `AI_PROVIDER=fake` selects the deterministic test provider (used by the end-to-end tests; its output is labelled as synthetic).
+- Without `EMAIL_PROVIDER`, `EMAIL_API_KEY` and `EMAIL_FROM`, application emails (invitations, alerts) are not sent; the mailer logs a line and continues. Auth emails are sent by the local Supabase stack to the mail catcher.
+- Social platforms need a public HTTPS redirect URL, and every adapter requires `https` media URLs, so real OAuth, webhooks and media publishing cannot be exercised against the local stack. Tests use the mock platform server (`tests/helpers/mock-platform/`, selected through `SOCIAL_API_BASE_URL_OVERRIDE`; see `SOCIAL_API_INTEGRATIONS.md` and `TESTING_STRATEGY.md`).
 
 ## 3. Supabase configuration (staging and production)
 
-Do these steps once per project.
+Do these steps once per project. **None of them has been done yet** (section 0).
 
 1. **Create the project** in the region closest to most users. Save the database password in a password manager.
 2. **API keys:** use the new keys. Copy the **publishable** key (`sb_publishable_…`) and create a **secret** key (`sb_secret_…`). Disable the legacy `anon` and `service_role` keys once nothing uses them (they are scheduled for deprecation in early 2027).
@@ -69,10 +86,10 @@ Do these steps once per project.
    - Redirect URLs: production — exact URLs (`https://app.example.com/auth/confirm`, `/auth/callback`). Staging — add `https://*-<vercel-team-slug>.vercel.app/**` for previews. Local — `http://localhost:3000/**`.
 5. **Auth → Email:** enable confirmation. Replace templates with the files in `supabase/templates/` (they use the `token_hash` link to `/auth/confirm`).
 6. **Auth → SMTP:** configure a custom SMTP provider. The built-in sender allows 2 emails per hour to team addresses only and is not for production.
-7. **Auth → Security:** enable CAPTCHA, leaked-password protection, minimum password length 10. Review rate limits.
+7. **Auth → Security:** leaked-password protection, minimum password length 10. Review rate limits. **Do not enable CAPTCHA yet:** the auth Server Actions pass a `captchaToken` through to Supabase when one is supplied, but no CAPTCHA widget is built, so with CAPTCHA enabled in Supabase every sign-up, sign-in and reset request would be refused. Choose a provider and build the widget first.
 8. **Auth → Providers:** enable only the OAuth login providers you will list in `NEXT_PUBLIC_AUTH_PROVIDERS`.
-9. **Storage:** buckets are created by migration (`media` private, `avatars` public). Set the global file size limit to match the largest plan.
-10. **Extensions:** `pg_cron`, `pg_net`, `pgtap` (tests) are enabled by migration.
+9. **Storage:** buckets are created by migration (`media` private, `avatars` public). The `media` bucket's own limit is 500 MB (set in the media migration); set the project's global file size limit at least that high (locally `supabase/config.jsonc` sets 500 MiB).
+10. **Extensions:** `pg_cron` and `pg_net` are enabled by the first migration. `pgtap` is not in a migration; `supabase test db` provides it for the test run.
 11. **Vault secrets** (SQL editor, run once per environment; never commit real values):
     ```sql
     select vault.create_secret('https://app.example.com', 'app_base_url', 'Base URL the cron jobs call');
@@ -96,27 +113,27 @@ The full list with comments is in the root `.env.example`. Summary:
 | `TOKEN_ENCRYPTION_KEYS` | **secret** | all | JSON map of version → base64 32-byte key. Different per environment |
 | `TOKEN_ENCRYPTION_ACTIVE_VERSION` | server | all | |
 | `CRON_SECRET`, `CRON_SECRET_PREVIOUS` | **secret** | production, staging | Same value as Vault `cron_secret` |
-| `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL_DEFAULT`, `AI_MODEL_FAST` | **secret** / server | all | |
-| `META_APP_ID`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, `META_GRAPH_VERSION` | **secret** / server | per environment | One Meta app per environment is recommended |
+| `AI_PROVIDER`, `AI_API_KEY`, `AI_MODEL_DEFAULT`, `AI_MODEL_FAST` | **secret** / server | all | Providers built: `anthropic` (default; needs `AI_API_KEY` and `AI_MODEL_DEFAULT`; `AI_MODEL_FAST` falls back to the default model) and `fake` (tests and local only; refused when `VERCEL_ENV=production`) |
+| `META_APP_ID`, `META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`, `META_GRAPH_VERSION` | **secret** / server | per environment | One Meta app per environment is recommended. `META_GRAPH_VERSION` must look like `v27.0` |
 | `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET` | **secret** | per environment | Instagram Login |
-| `THREADS_APP_ID`, `THREADS_APP_SECRET` | **secret** | per environment | Tier 2 |
-| `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_API_VERSION` | **secret** / server | per environment | |
+| `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_API_VERSION` | **secret** / server | per environment | `LINKEDIN_API_VERSION` format `YYYYMM` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | **secret** | per environment | YouTube |
-| `X_CLIENT_ID`, `X_CLIENT_SECRET` | **secret** | per environment | Tier 2 |
-| `PINTEREST_APP_ID`, `PINTEREST_APP_SECRET` | **secret** | per environment | Tier 2 |
-| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT` | **secret** / server | per environment | Tier 3 |
-| `ENABLED_PLATFORMS` | server | all | Comma list; controls feature flags |
-| `PUBLISH_BATCH_SIZE`, `PUBLISH_TIME_BUDGET_SECONDS` | server | all | Optional tuning |
-| `PUBLISHING_PAUSED` | server | all | Incident switch (section 13.3) |
-| `EMAIL_FROM`, `EMAIL_PROVIDER`, `EMAIL_API_KEY` | **secret** / server | all | App emails (invitations, alerts) through the provider's HTTPS API |
-| `WHATSAPP_CONFIG_ID`, `LINKEDIN_PAGES_CLIENT_ID`, `LINKEDIN_PAGES_CLIENT_SECRET` | **secret** / server | per environment | Later tiers |
+| `YOUTUBE_PUSH_SECRET` | **secret** | per environment | Optional, at least 32 characters. The `hub.secret` of YouTube push subscriptions. When empty it is derived from `GOOGLE_CLIENT_SECRET`; set it so that rotating the Google secret does not invalidate subscriptions |
+| `ENABLED_PLATFORMS` | server | all | Comma list; controls feature flags. Missing means no platform is enabled; an unknown name fails validation |
+| `PUBLISH_BATCH_SIZE`, `PUBLISH_TIME_BUDGET_SECONDS` | server | all | Optional tuning (defaults 10 and 240) |
+| `PUBLISHING_PAUSED` | server | all | Incident switch (section 13.3). Only `true` or `false` is accepted |
+| `EMAIL_FROM`, `EMAIL_PROVIDER`, `EMAIL_API_KEY` | **secret** / server | all | App emails (invitations, alerts) through the provider's HTTPS API. The only adapter built is `resend`. When any of the three is missing nothing is sent |
+| `THREADS_*`, `X_*`, `PINTEREST_*`, `REDDIT_*`, `WHATSAPP_CONFIG_ID`, `LINKEDIN_PAGES_CLIENT_ID`, `LINKEDIN_PAGES_CLIENT_SECRET` | **secret** / server | — | Accepted by `config/env.ts` but **used by no code**: these platforms have no adapter. Leave them empty |
+| `SOCIAL_API_BASE_URL_OVERRIDE` | server | tests only | Sends every adapter call to the mock platform server. Validation refuses it when `VERCEL_ENV=production` |
+| `VERCEL_AUTOMATION_BYPASS_SECRET` | **secret** | — | Accepted by `config/env.ts`; not used by any code yet (see section 11) |
 
 Rules:
 - In Vercel, add every secret with type **Secret** (write-only). Set separate values for **Production** and **Preview**.
 - Environment variable changes apply only to **new** deployments: redeploy after changing one.
 - Total size limit is 64 KB per deployment.
 - `npx vercel env pull .env.local` can fetch Development values for local work. Never commit `.env.local`.
-- `src/config/env.ts` validates everything at startup. A missing or malformed variable fails the build or the first request with a clear message, not a mystery later.
+- `config/env.ts` is the only server module that reads `process.env`. `instrumentation.ts` validates it when a server instance starts (not during `next build`): a malformed variable stops the server with a message that names the variable and never shows its value. Only `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` are required to start; every secret is optional at start and the code that needs it fails with an error naming the variable (`requireEnv`). In production the server logs a warning at start when `SUPABASE_SECRET_KEY`, `TOKEN_ENCRYPTION_KEYS` or `CRON_SECRET` is missing, or `NEXT_PUBLIC_APP_URL` is not set.
+- `CRON_SECRET` must be at least 32 characters. `TOKEN_ENCRYPTION_ACTIVE_VERSION` must name a key present in `TOKEN_ENCRYPTION_KEYS`.
 
 ## 5. GitHub integration
 
@@ -131,7 +148,10 @@ Rules:
 | `STAGING_PROJECT_ID`, `STAGING_DB_PASSWORD` | `supabase link` + `db push` on `develop` |
 | `PRODUCTION_PROJECT_ID`, `PRODUCTION_DB_PASSWORD` | `supabase link` + `db push` on `main` |
 
-5. Workflows (see `PROJECT_FOLDER_STRUCTURE.md`): `ci.yml`, `e2e.yml`, `db-migrate.yml`.
+5. Workflows:
+   - `ci.yml` — **exists** (never run on GitHub yet). On every pull request and on pushes to `main` and `develop` it runs two jobs: (a) lint, typecheck, unit tests, build; (b) start the local database, `supabase db reset`, the pgTAP suite, and a check that `types/database.types.ts` matches the schema. It does **not** run the integration tests or the end-to-end tests.
+   - `e2e.yml` — **not created**. End-to-end and integration tests run only on a developer machine today.
+   - `db-migrate.yml` — **not created**. It would run `supabase link` + `supabase db push` against the hosted projects, which needs approval. Until it exists, migrations reach a hosted project only by a person running `npx supabase db push`.
 
 Branch flow: `feature/*` → pull request → `develop` (staging) → pull request → `main` (production).
 
@@ -149,6 +169,8 @@ Branch flow: `feature/*` → pull request → `develop` (staging) → pull reque
 10. Firewall: add rate-limit rules for `/login`, `/register`, `/forgot-password`. Do **not** apply challenge actions to `/api/cron/*` or `/api/webhooks/*`.
 
 ## 7. Database migration workflow
+
+Built today: the developer steps and the pull-request check (`ci.yml`). Not built: the two `supabase db push` steps (`db-migrate.yml`, section 5).
 
 ```
 developer                       CI                              Supabase
@@ -179,27 +201,16 @@ Rules:
 
 ### 8.1 Primary: Supabase Cron
 
-Created by the migration `cron_jobs.sql`. Shape of each job:
+Created by the migration `20261129101100_cron_jobs.sql`. Each job calls one helper function:
 
 ```sql
-select cron.schedule(
-  'publish-due-posts',
-  '* * * * *',
-  $$
-  select net.http_post(
-    url     := (select decrypted_secret from vault.decrypted_secrets where name = 'app_base_url')
-               || '/api/cron/publish',
-    headers := jsonb_build_object(
-                 'Content-Type', 'application/json',
-                 'Authorization', 'Bearer ' ||
-                   (select decrypted_secret from vault.decrypted_secrets where name = 'cron_secret')
-               ),
-    body    := '{}'::jsonb,
-    timeout_milliseconds := 5000
-  );
-  $$
-);
+select cron.schedule('publish-due-posts', '* * * * *',
+  $$select private.invoke_cron_route('/api/cron/publish')$$);
 ```
+
+`private.invoke_cron_route(path)` reads `app_base_url` and `cron_secret` from Vault each time, and sends `net.http_post` to `<app_base_url><path>` with `Authorization: Bearer <cron_secret>`, an empty JSON body and a 5-second timeout. When either secret is missing or empty, or the base URL is not `http(s)`, it sends nothing and returns null: on a database without the Vault secrets every job is a no-op. It accepts only paths of the form `/api/cron/<name>`.
+
+All seven routes exist. Each verifies the bearer secret in constant time (401 otherwise), answers `202 {"accepted":true,"runId":"<uuid>"}` at once, runs the job in `after()` and records a heartbeat (`lib/cron/run-job.ts`). Each exports `maxDuration = 300` and accepts both `POST` (Supabase Cron) and `GET` (Vercel Cron).
 
 | Job name | Schedule (UTC) | Route |
 |---|---|---|
@@ -213,12 +224,14 @@ select cron.schedule(
 
 Facts to keep in mind:
 - Supabase recommends at most 8 jobs running at the same time and each under 10 minutes. These jobs only send an HTTP request, so each finishes in milliseconds.
-- `cron.job_run_details` is not cleaned automatically; the `cleanup` route deletes old rows.
-- `pg_net` is asynchronous. A timeout in `net._http_response` does not mean the app failed; the route answers `202` quickly and works afterwards. Use the app's own heartbeat table to judge job health.
+- `cron.job_run_details` is not cleaned automatically; the `cleanup` job deletes rows older than 7 days (and old `net._http_response` rows) through `run_retention_cleanup`.
+- `pg_net` is asynchronous. A timeout in `net._http_response` does not mean the app failed; the route answers `202` quickly and works afterwards. Use the app's own heartbeat table (`private.job_heartbeats`, read by owners and admins through the `get_job_health` function) to judge job health.
 - The staging project's Vault points at the staging domain. Preview deployments never receive cron calls.
 - The decrypted secret is visible in `net.http_request_queue` to roles that can log in to the database while a request waits. Limit database logins to project owners and use this secret for nothing else.
 
 ### 8.2 Safety net: Vercel Cron (Pro)
+
+This is the content of the committed `vercel.json`:
 
 ```json
 {
@@ -242,9 +255,31 @@ Facts to keep in mind:
 
 ## 9. Production deployment (first launch)
 
+### 9.1 What a first deployment still needs
+
+Nothing below has been done. Items marked (approval) need a decision by the product owner before anyone starts.
+
+| # | Needed | Notes |
+|---|---|---|
+| 1 | Approval to deploy and to pay for Vercel Pro and Supabase Pro (approval) | Section 1 |
+| 2 | Apply the 18 migrations to the hosted Supabase project | It has no schema today. By hand with `npx supabase link` + `npx supabase db push`, or create `db-migrate.yml` first (approval) |
+| 3 | Hosted Supabase configuration | All of section 3: keys, URL allow-list, email templates, custom SMTP, Vault secrets `app_base_url` and `cron_secret` |
+| 4 | Vercel project, environment variables, domain | Sections 4, 6 and 10 |
+| 5 | Platform developer apps and credentials: Meta (Facebook, Instagram), LinkedIn, Google (YouTube) | No adapter has been run against a real platform. The differences found against the official documentation, and the items still marked UNVERIFIED, are in `SOCIAL_API_INTEGRATIONS.md`; each must be tested with a real app on staging before customers use it |
+| 6 | AI provider API key and model IDs | The Anthropic adapter is covered by unit tests in which `fetch` is always a mock; no real call has been made |
+| 7 | Email provider (`resend` is the only adapter) and sending domain | Invitations and alert emails are not sent without it |
+| 8 | CAPTCHA provider and widget | Not built (section 3, step 7) |
+| 9 | Content-Security-Policy | Not built. `next.config.ts` sends only the static security headers. See `SECURITY_ARCHITECTURE.md` |
+| 10 | Vercel Firewall rate-limit rules | Not configured (section 6, step 10) |
+| 11 | Run CI on GitHub for the first time; create `e2e.yml` | `ci.yml` has never run there |
+| 12 | Monitoring, alerts, drills | Sections 12 and 13.5 |
+| 13 | Legal review of the privacy, terms and data-deletion pages | The pages exist; their text has not been reviewed |
+
+### 9.2 Launch steps
+
 1. Supabase production project configured (section 3).
 2. `main` contains the release commit; CI is green.
-3. Migrations applied by `db-migrate.yml`; confirm with `npx supabase migration list`.
+3. Migrations applied (by `db-migrate.yml` once it exists, otherwise by hand with `npx supabase db push`); confirm with `npx supabase migration list`.
 4. Seed production data that is part of the product (plans) through its data migration.
 5. Vercel production environment variables set; production deployment built.
 6. Custom domain attached and verified (section 10).
@@ -272,9 +307,11 @@ Changing the domain later means repeating step 4 everywhere. Keep the list of pl
 - Because OAuth providers require exact redirect URIs, social connection flows are tested on the fixed staging domain. Feature previews are for everything else.
 - Supabase Auth email links work on previews because the wildcard redirect URL is on the staging allow-list.
 - Preview data is shared staging data: do not put real customer data there.
-- E2E runs against the preview URL using Vercel's automation bypass secret to pass Deployment Protection.
+- E2E against a preview URL is **not built**. `playwright.config.ts` accepts `PLAYWRIGHT_BASE_URL`, but the specs depend on the local seed data and the mock platform server, and nothing sends Vercel's automation bypass secret. Today the end-to-end tests run only against a local production build.
 
 ## 12. Production monitoring
+
+Plan only: no monitoring or alert is configured. What exists in the code: `GET /api/health` (answers `{"status":"ok"}` with `Cache-Control: no-store`, no database call), job heartbeats with a job health panel (on the audit-log settings page) and a publisher health panel (on the calendar page), the attempt history in `publishing_attempts`, and `onRequestError` logging in `instrumentation.ts`. There is no cron route that checks heartbeats and emails admins about a missed job (the seven routes are listed in section 8.1). Platform quota counters and alerts: not verified in this pass. The rows below are the plan.
 
 | Signal | Tool | Alert when |
 |---|---|---|
@@ -309,7 +346,7 @@ Log retention is short on Vercel (Pro: 1 day for runtime logs; 30 days with Obse
 
 ### 13.3 Publishing safety switch
 
-- An environment flag `PUBLISHING_PAUSED=true` makes `/api/cron/publish` claim nothing. Use it when a platform incident or a bug could cause wrong posts. Jobs stay `pending` and run after the flag is removed (subject to the missed-window rule).
+- An environment flag `PUBLISHING_PAUSED=true` makes `/api/cron/publish` claim nothing (built; covered by an integration test). Use it when a platform incident or a bug could cause wrong posts. Jobs stay `pending` and run after the flag is removed (subject to the missed-window rule). Like every environment variable it takes effect only on a new deployment.
 - A single platform can be switched off with `ENABLED_PLATFORMS`.
 
 ### 13.4 Secrets
