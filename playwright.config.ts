@@ -3,15 +3,22 @@ import { defineConfig, devices } from "@playwright/test";
 import { getLocalSupabaseEnv } from "./tests/helpers/local-supabase-env.mjs";
 import { getMockPlatformEnv } from "./tests/helpers/mock-platform/env.mjs";
 
+const port = Number(process.env.PORT ?? 3000);
+const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://localhost:${port}`;
+
 // End-to-end tests always run against the local Supabase stack and the mock
 // platform server — never a hosted project or a real social platform.
 const localEnv = process.env.PLAYWRIGHT_BASE_URL
   ? {}
   : // AI_PROVIDER=fake selects the deterministic, clearly labelled test provider: no real AI calls.
-    { ...getLocalSupabaseEnv(), ...getMockPlatformEnv(), AI_PROVIDER: "fake" };
-
-const port = Number(process.env.PORT ?? 3000);
-const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? `http://localhost:${port}`;
+    {
+      ...getLocalSupabaseEnv(),
+      ...getMockPlatformEnv(),
+      AI_PROVIDER: "fake",
+      // Follows PORT, so the suite can run beside a dev server that holds port 3000.
+      NEXT_PUBLIC_APP_URL: baseURL,
+      PORT: String(port),
+    };
 
 export default defineConfig({
   testDir: "./tests/e2e",

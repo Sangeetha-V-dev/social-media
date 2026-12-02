@@ -54,7 +54,7 @@ The acceptance criteria of each phase are marked one by one in `DEVELOPMENT_ROAD
 - [x] Audit log, notifications, rate limit, usage counters: helpers wired into the actions (unit tests assert the calls)
 - [x] Encryption module, cron auth, job heartbeats, shared cron route helper `lib/cron/run-job.ts` (unit tests)
 - [~] Realtime notifications bell — unit test with mocked Realtime and pgTAP channel authorization; no end-to-end test of a live notification
-- [ ] CSP with nonce — not built; static security headers only (the comment in `next.config.ts` that a CSP "is added separately" is not true yet)
+- [x] Content-Security-Policy, static and without a nonce: inline scripts are allowed because nonces are incompatible with Cache Components (`lib/security/csp.test.ts`, `tests/e2e/security-headers.spec.ts`)
 - [ ] MFA — not built (the security page says so)
 - [ ] `e2e.yml` workflow
 - [!] `db-migrate.yml` workflow — needs approval (it would deploy to the hosted project)

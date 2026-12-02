@@ -269,7 +269,7 @@ Nothing below has been done. Items marked (approval) need a decision by the prod
 | 6 | AI provider API key and model IDs | The Anthropic adapter is covered by unit tests in which `fetch` is always a mock; no real call has been made |
 | 7 | Email provider (`resend` is the only adapter) and sending domain | Invitations and alert emails are not sent without it |
 | 8 | CAPTCHA provider and widget | Not built (section 3, step 7) |
-| 9 | Content-Security-Policy | Not built. `next.config.ts` sends only the static security headers. See `SECURITY_ARCHITECTURE.md` |
+| 9 | Content-Security-Policy | Built (static, no nonce; allows inline scripts). Nothing to configure: it reads `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_APP_URL` at build time. See `SECURITY_ARCHITECTURE.md` section 9 |
 | 10 | Vercel Firewall rate-limit rules | Not configured (section 6, step 10) |
 | 11 | Run CI on GitHub for the first time; create `e2e.yml` | `ci.yml` has never run there |
 | 12 | Monitoring, alerts, drills | Sections 12 and 13.5 |
