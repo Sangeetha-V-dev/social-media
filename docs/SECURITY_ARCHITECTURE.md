@@ -7,7 +7,7 @@
 
 | Control | State |
 |---|---|
-| Content Security Policy with a per-request nonce | **Not built.** No `Content-Security-Policy` header is sent (section 9) |
+| Content Security Policy | **Built without a nonce**: inline scripts are allowed (section 9) |
 | CAPTCHA on auth forms | **Not built.** The auth actions pass an optional `captchaToken` through to Supabase Auth, but no form renders a CAPTCHA widget and none is configured in `supabase/config.jsonc` (section 3) |
 | MFA (TOTP) | **Not built.** No enrolment or challenge screen, no `aal` enforcement; TOTP is switched off in `supabase/config.jsonc` (section 3) |
 | Vercel WAF rate-limit rules | **Not configured.** They are settings of a hosted project and nothing is deployed (section 10) |
@@ -32,7 +32,7 @@
 | Account takeover | Supabase Auth and its rate limits, 10-character minimum password, generic answers. Planned and not built: CAPTCHA, MFA for admins. Leaked-password protection is a hosted-project setting and is not enabled anywhere yet |
 | Token theft from database, logs or browser | App-layer encryption, server-only modules, log redaction |
 | Forged requests to callbacks, webhooks, cron | OAuth `state` (PKCE is not used, section 5), signature checks, shared-secret check |
-| Injection (XSS, SQL, prompt injection) | React escaping, parameterised queries, AI output treated as untrusted text. A CSP is planned and not built |
+| Injection (XSS, SQL, prompt injection) | React escaping, parameterised queries, AI output treated as untrusted text. A static CSP blocks foreign scripts, eval, framing and foreign connections (it allows inline scripts, section 9) |
 | Abuse and cost attacks (AI spam, API floods) | Rate limits, plan credits, per-workspace spend caps |
 | Mistakes by our own automation | Human approval, caps, idempotent jobs, audit log |
 
@@ -188,9 +188,9 @@ Full design: `DATABASE_SCHEMA.md` section 7. Summary:
 | `Referrer-Policy` | `strict-origin-when-cross-origin` | Built |
 | `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` | Built |
 | `X-Frame-Options` | `DENY` | Built |
-| `Content-Security-Policy` | Design: `default-src 'self'; script-src 'self' 'nonce-…' 'strict-dynamic'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://<project>.supabase.co https://<platform CDNs>; connect-src 'self' https://<project>.supabase.co wss://<project>.supabase.co; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` | **Not built** |
+| `Content-Security-Policy` | Design: `default-src 'self'; script-src 'self' 'nonce-…' 'strict-dynamic'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://<project>.supabase.co https://<platform CDNs>; connect-src 'self' https://<project>.supabase.co wss://<project>.supabase.co; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` | Built without a nonce. A static policy is set in `next.config.ts` from `lib/security/csp.ts`: `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: <supabase>; connect-src 'self' <supabase http and ws>; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` |
 
-**The Content Security Policy is not implemented.** No CSP header is sent and `proxy.ts` creates no nonce; the comment in `next.config.ts` only points at this section. Until it exists, `X-Frame-Options: DENY` is the only framing protection, and the inline theme script in the root layout has no nonce. When it is added: report-only first in preview, then enforced; note that the avatar `<img>` hosts and the inline theme script both need to be allowed for.
+**The Content Security Policy is implemented without a nonce.** Next.js documents nonce-based CSP as incompatible with Partial Prerendering: every page here has a prerendered shell (Cache Components), and scripts in a prerendered shell cannot carry a nonce that changes per request. A trial of the strict policy in report-only mode showed that it would block the framework's own inline bootstrap scripts on every page. The policy therefore allows inline scripts. What it still forbids: scripts from any other origin, `eval` (production), plugins, framing, `<base>` changes, form posts to other sites, and connections to anything but the app and Supabase. What it does not stop: an injected inline script, so React's escaping and the ban on `dangerouslySetInnerHTML` remain the defence against XSS. Images are allowed from any `https` host because avatars and previews come from platform CDNs. In development the policy also allows `eval` and the dev websocket. Zod runs with `jitless` in the browser (`instrumentation-client.ts`) so its eval probe is not reported. Verified by `lib/security/csp.test.ts` and `tests/e2e/security-headers.spec.ts` (no violation on public and signed-in pages; a script from another origin is blocked). A nonce-based strict policy would require giving up Cache Components and rendering every page on each request; that is a product decision and has not been taken.
 
 ## 10. Rate limiting (without Redis)
 
@@ -412,7 +412,7 @@ Application-level changes from the same review:
 
 Still open after the review (accepted for now, not fixed):
 
-- No Content-Security-Policy header, no CAPTCHA widget, no multi-factor authentication, no WAF rules.
+- The Content-Security-Policy (added 2026-12-02) allows inline scripts; see section 9. No CAPTCHA widget, no multi-factor authentication, no WAF rules.
 - Submitting or withdrawing a post, a publisher moving an approved post back to draft, and changing `workspaces.approval_required` can still be done by a direct write and are then audited only when done through the app.
 - A member can reserve an upload and never complete it; the object is removed after 24 hours by the cleanup job and never counts as usable media.
 - `retry_post_variant` and `resolve_variant_verification` are audited by the Server Action only.
